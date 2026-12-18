@@ -206,7 +206,7 @@ pub fn run_benchmarks() -> Result<()> {
     let (dec_med, dec_min, dec_max) = measure_median(STREAM_BENCH_ITERS, || {
         dec_out.clear();
         let mut reader = Cursor::new(&sealed_sample);
-        envelope::open_stream(&enc_sk, &mut reader, &mut dec_out, None)?;
+        envelope::open_stream_unverified(&enc_sk, &mut reader, &mut dec_out, None)?;
         black_box(dec_out.len());
         Ok(())
     })?;

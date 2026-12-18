@@ -17,6 +17,16 @@ fn temp_test_dir(name: &str) -> PathBuf {
     dir
 }
 
+fn write_passphrase_file(path: &std::path::Path, contents: &str) {
+    fs::write(path, contents).expect("write passphrase file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 passphrase file");
+    }
+}
+
 fn extract_fingerprint_from_stdout(text: &str) -> String {
     text.lines()
         .find(|line| line.starts_with("Fingerprint : "))
@@ -40,9 +50,9 @@ fn cli_end_to_end_force_auth_fingerprint_and_exit_codes() {
     let alice_pass_file = root.join("alice.pass");
     let bob_enc_pass_file = root.join("bob_enc.pass");
     let bob_sign_pass_file = root.join("bob_sign.pass");
-    fs::write(&alice_pass_file, format!("{alice_pass}\r\n")).expect("write pass file");
-    fs::write(&bob_enc_pass_file, format!("{bob_enc_pass}\n")).expect("write bob enc pass");
-    fs::write(&bob_sign_pass_file, format!("{bob_sign_pass}\n")).expect("write bob sign pass");
+    write_passphrase_file(&alice_pass_file, &format!("{alice_pass}\r\n"));
+    write_passphrase_file(&bob_enc_pass_file, &format!("{bob_enc_pass}\n"));
+    write_passphrase_file(&bob_sign_pass_file, &format!("{bob_sign_pass}\n"));
 
     // Exit code 3: short passphrase (< 12 chars) rejected on keygen
     let short_dir = root.join("short");
@@ -352,7 +362,7 @@ fn cli_pipes_stdin_stdout_and_unverified_stdout_protection() {
     let keys_dir = root.join("keys");
     let pass = "pipe-strong-passphrase-v4";
     let pass_file = root.join("pipe.pass");
-    fs::write(&pass_file, format!("{pass}\n")).expect("write pass");
+    write_passphrase_file(&pass_file, &format!("{pass}\n"));
 
     let out = Command::new(bin)
         .args(["keygen", "--out"])
@@ -638,8 +648,8 @@ fn cli_passwd_rotation_detached_sign_verify_and_bidi_rejection() {
     let new_pass = "new-rotated-passphrase-456";
     let old_file = root.join("old.pass");
     let new_file = root.join("new.pass");
-    fs::write(&old_file, format!("{old_pass}\n")).expect("write old pass");
-    fs::write(&new_file, format!("{new_pass}\n")).expect("write new pass");
+    write_passphrase_file(&old_file, &format!("{old_pass}\n"));
+    write_passphrase_file(&new_file, &format!("{new_pass}\n"));
 
     let out = Command::new(bin)
         .args(["keygen", "--out"])
@@ -845,6 +855,45 @@ fn cli_unix_passphrase_fd_and_force_key_overwrite() {
         .expect("write fd pass");
     let fp_out = fp_child.wait_with_output().expect("wait fingerprint fd");
     assert_eq!(fp_out.status.code(), Some(0));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_unix_rejects_open_passphrase_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = env!("CARGO_BIN_EXE_pqvault");
+    let root = temp_test_dir("unix_pass_perms");
+    let open_pass_file = root.join("open.pass");
+    fs::write(&open_pass_file, b"too-open-passphrase-123\n").expect("write pass");
+    fs::set_permissions(&open_pass_file, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+    // 0644 passphrase file must be rejected before generating keys
+    let out_dir = root.join("rejected_keys");
+    let out = Command::new(bin)
+        .args(["keygen", "--out"])
+        .arg(&out_dir)
+        .arg("--passphrase-file")
+        .arg(&open_pass_file)
+        .output()
+        .expect("run keygen with 0644 passphrase file");
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("0600"));
+    assert!(!out_dir.exists());
+
+    // After tightening to 0600, the exact same file succeeds
+    fs::set_permissions(&open_pass_file, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    let ok_out_dir = root.join("ok_keys");
+    let ok_out = Command::new(bin)
+        .args(["keygen", "--out"])
+        .arg(&ok_out_dir)
+        .arg("--passphrase-file")
+        .arg(&open_pass_file)
+        .output()
+        .expect("run keygen with 0600 passphrase file");
+    assert_eq!(ok_out.status.code(), Some(0));
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -1,6 +1,6 @@
 [package]
 name = "pqvault"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Experimental post-quantum file encryption and signing CLI using IETF X-Wing (ML-KEM-768 + X25519) and RFC 10073 Composite ML-DSA-65 + Ed25519"

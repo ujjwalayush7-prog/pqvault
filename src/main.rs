@@ -1,6 +1,6 @@
 //! CLI entrypoint for `pqvault` v4.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -408,7 +408,20 @@ fn read_passphrase_file(path: &Path) -> Result<Zeroizing<String>> {
             path.display()
         ))
     })?;
-    let meta_len = file.metadata()?.len();
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(PqVaultError::PassphraseInput(format!(
+                "passphrase file `{}` permissions {:04o} are too open; expected 0600 (run `chmod 600`)",
+                path.display(),
+                mode
+            )));
+        }
+    }
+    let meta_len = meta.len();
     if meta_len > MAX_PASSPHRASE_FILE_BYTES {
         return Err(PqVaultError::PassphraseInput(format!(
             "passphrase file `{}` exceeds {MAX_PASSPHRASE_FILE_BYTES}-byte cap",
@@ -586,8 +599,6 @@ fn cmd_keygen(args: KeygenArgs) -> Result<()> {
             (Some(shared.clone()), Some(shared))
         };
 
-    fs::create_dir_all(&args.out)?;
-
     let (enc_pk, enc_sk) = kem::generate_keypair()?;
     let (sign_pk, sign_sk) = sign::generate_keypair()?;
 
@@ -595,10 +606,14 @@ fn cmd_keygen(args: KeygenArgs) -> Result<()> {
     let enc_pass_ref = enc_passphrase.as_deref().map(|s| s.as_str());
     let sign_pass_ref = sign_passphrase.as_deref().map(|s| s.as_str());
 
-    keys::save_encryption_public_key(&enc_pub_path, &enc_pk, args.force)?;
-    keys::save_encryption_private_key(&enc_key_path, &enc_sk, enc_pass_ref, kdf, args.force)?;
-    keys::save_signing_public_key(&sign_pub_path, &sign_pk, args.force)?;
-    keys::save_signing_private_key(&sign_key_path, &sign_sk, sign_pass_ref, kdf, args.force)?;
+    keys::save_keypair_bundle(
+        &args.out,
+        (&enc_pk, &enc_sk),
+        (&sign_pk, &sign_sk),
+        (enc_pass_ref, sign_pass_ref),
+        kdf,
+        args.force,
+    )?;
 
     let protection = if enc_pass_ref.is_some() {
         format!(
@@ -756,7 +771,7 @@ fn cmd_decrypt(args: DecryptArgs) -> Result<()> {
                 expected_signer.as_ref(),
             )?
         } else {
-            envelope::open_reader_to_file(
+            envelope::open_reader_to_file_verified(
                 &recipient_sk,
                 &mut reader,
                 &args.out,
@@ -776,7 +791,7 @@ fn cmd_decrypt(args: DecryptArgs) -> Result<()> {
             expected_signer.as_ref(),
         )?
     } else {
-        envelope::open_file(
+        envelope::open_file_verified(
             &recipient_sk,
             &args.input,
             &args.out,

@@ -719,6 +719,96 @@ where
     ))
 }
 
+struct CreatedFilesRollbackGuard {
+    paths: Vec<std::path::PathBuf>,
+    active: bool,
+}
+
+impl CreatedFilesRollbackGuard {
+    fn new(enabled: bool) -> Self {
+        Self {
+            paths: Vec::new(),
+            active: enabled,
+        }
+    }
+
+    fn record(&mut self, path: &Path) {
+        if self.active {
+            self.paths.push(path.to_path_buf());
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+        self.paths.clear();
+    }
+}
+
+impl Drop for CreatedFilesRollbackGuard {
+    fn drop(&mut self) {
+        if self.active {
+            for p in &self.paths {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn write_keypair_bundle_inner(
+    out_dir: &Path,
+    enc: (&HybridPublicKey, &HybridPrivateKey),
+    sign: (&SigningPublicKey, &SigningPrivateKey),
+    passphrases: (Option<&str>, Option<&str>),
+    kdf: Argon2Params,
+    force: bool,
+    run_precheck: bool,
+) -> Result<()> {
+    let (enc_pk, enc_sk) = enc;
+    let (sign_pk, sign_sk) = sign;
+    let (enc_passphrase, sign_passphrase) = passphrases;
+    let enc_pub_path = out_dir.join("enc.pub");
+    let enc_key_path = out_dir.join("enc.key");
+    let sign_pub_path = out_dir.join("sign.pub");
+    let sign_key_path = out_dir.join("sign.key");
+
+    if run_precheck {
+        for path in [&enc_pub_path, &enc_key_path, &sign_pub_path, &sign_key_path] {
+            crate::fs_util::ensure_can_write(path, force)?;
+        }
+    }
+
+    std::fs::create_dir_all(out_dir)?;
+
+    let mut rollback = CreatedFilesRollbackGuard::new(!force);
+    save_encryption_public_key(&enc_pub_path, enc_pk, force)?;
+    rollback.record(&enc_pub_path);
+
+    save_encryption_private_key(&enc_key_path, enc_sk, enc_passphrase, kdf, force)?;
+    rollback.record(&enc_key_path);
+
+    save_signing_public_key(&sign_pub_path, sign_pk, force)?;
+    rollback.record(&sign_pub_path);
+
+    save_signing_private_key(&sign_key_path, sign_sk, sign_passphrase, kdf, force)?;
+    rollback.disarm();
+    Ok(())
+}
+
+/// Write a full `keygen` bundle (`enc.pub`, `enc.key`, `sign.pub`, `sign.key`) transactionally.
+///
+/// When `force == false`, checks all 4 target paths upfront and best-effort deletes any newly
+/// created files from this call if writing a later file fails.
+pub fn save_keypair_bundle(
+    out_dir: &Path,
+    enc: (&HybridPublicKey, &HybridPrivateKey),
+    sign: (&SigningPublicKey, &SigningPrivateKey),
+    passphrases: (Option<&str>, Option<&str>),
+    kdf: Argon2Params,
+    force: bool,
+) -> Result<()> {
+    write_keypair_bundle_inner(out_dir, enc, sign, passphrases, kdf, force, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,6 +986,50 @@ mod tests {
             load_signing_private_key(&bad_len_path, None),
             Err(PqVaultError::InvalidKeyFormat(_))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keygen_bundle_rolls_back_earlier_files_when_later_write_fails() {
+        let (enc_pk, enc_sk) = kem::generate_keypair().expect("kem keygen");
+        let (sign_pk, sign_sk) = sign::generate_keypair().expect("sign keygen");
+
+        let dir = std::env::temp_dir().join(format!(
+            "pqvault_keygen_rollback_{}_{}",
+            std::process::id(),
+            getrandom::u64().expect("rng")
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // Pre-populate sign.pub so step 3 fails mid-bundle (bypassing precheck to simulate I/O error)
+        let sign_pub_path = dir.join("sign.pub");
+        fs::write(&sign_pub_path, b"preexisting blocker").expect("write blocker");
+
+        let res = write_keypair_bundle_inner(
+            &dir,
+            (&enc_pk, &enc_sk),
+            (&sign_pk, &sign_sk),
+            (None, None),
+            Argon2Params::default(),
+            false,
+            false,
+        );
+        assert!(res.is_err());
+
+        // Earlier files newly created by the failed keygen call must be cleaned up automatically
+        assert!(
+            !dir.join("enc.pub").exists(),
+            "enc.pub should be rolled back"
+        );
+        assert!(
+            !dir.join("enc.key").exists(),
+            "enc.key should be rolled back"
+        );
+        assert!(
+            sign_pub_path.exists(),
+            "pre-existing sign.pub must not be deleted"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,4 +1,4 @@
-# pqvault (`v0.4.0`)
+# pqvault (`v0.4.1`)
 
 > [!WARNING]
 > **Experimental & Unaudited Software:** The underlying `ML-KEM-768` and `ML-DSA-65` implementations come from Cryspen's [`libcrux`](https://github.com/cryspen/libcrux) (`=0.0.13`, pinned pre-`1.0` dependencies with components formally verified via `hax` and `F*`), paired with `dalek-cryptography` (`x25519-dalek`, `ed25519-dalek`) and `RustCrypto` primitives. However, the `pqvault` CLI wrapper and wire formats (`PQK2`, `PQV4`, `PQS1`) have **not been independently audited**. For irreplaceable production secrets, use an established, audited tool such as [`age`](https://github.com/FiloSottile/age).
@@ -16,8 +16,9 @@ See [`SPEC.md`](SPEC.md) for byte-level format layouts, [`SECURITY.md`](SECURITY
 - **Single-Pass Constant-RAM Streaming (`PQV4`) with Identity Binding:** Self-delimiting `64 KiB` STREAM-style AES-256-GCM chunks (`chunk_flags || enc_len || ct_and_tag`) decrypt in one pass without `Seek` (`--in -` / `--out -` pipes supported). Signed envelopes cryptographically bind both `recipient_fingerprint (16 B)` and `sender_fingerprint (16 B)` into the signed `SHA3-256` transcript under `pqvault-v4-composite-stream`.
 - **Fail-Closed Verification & Safe I/O:**
   - `pqvault decrypt` requires either `--verify <SIGN_PUB>` or explicit `--no-verify`.
-  - `decrypt --out -` spools into a `0600` temp file and **never emits stdout bytes** unless all AEAD chunks and any composite signature verify cleanly.
-  - All key/file writers refuse silent overwrites (`--force` required; exit code `4`), create private keys/decrypted outputs/temp files with `0o600` from creation on Unix (`#[cfg(unix)] OpenOptionsExt::mode`), and call `sync_all()` before atomic rename/hard-link commit.
+  - `decrypt --out -` spools decrypted plaintext into an ephemeral `0600` temp file in `$TMPDIR` and **never emits stdout bytes** unless all AEAD chunks and any composite signature verify cleanly. (Trade-offs: `$TMPDIR` requires free space matching the plaintext size—watch small `tmpfs` mounts—and an uncatchable `SIGKILL` could leave an orphaned `0600` temp file until cleaned up.)
+  - Library decryption surfaces `open_file_verified`, `open_reader_to_file_verified`, and `open_reader_to_writer_verified` (raw unverified streaming is crate-private).
+  - All persistent writers refuse silent overwrites (`--force` required; exit code `4`), create private keys/decrypted outputs/temp files with `0o600` from creation on Unix (`#[cfg(unix)] OpenOptionsExt::mode`), reject Unix `--passphrase-file` permissions broader than `0600`, call `sync_all()` on both file data and (on Unix) the parent directory entry on commit, and roll back partial `keygen` bundles on error.
 - **Passphrase & Key Management Hygiene:** Enforces a `>= 12`-character minimum passphrase on creation/rotation, supports `--passphrase-file`, Unix `--passphrase-fd`, `--separate-passphrases` (and per-key files/env), `pqvault passwd` atomic key rotation/stripping, `pqvault fingerprint`, and `--recipient-fingerprint`.
 - **Detached Signatures (`PQS1`) Hardened Against Bidi Spoofing:** Stream-hashes files via `Sha3_256` under distinct domain context `pqvault-v3-detached-file-sha3-256` and rejects `\0`, disallowed control chars (`Cc`), and all Unicode `Cf`/`Zl`/`Zp` bidi/format/separator characters in trusted comments (`<= 1,024 B`).
 - **Property-Based Testing, Golden Vectors & `cargo-fuzz` Targets:** Includes **4,200 `proptest` property-based test cases** across 7 targets (`tests/fuzz_parsers.rs`), committed deterministic golden vectors (`tests/golden_formats.rs`), and standalone `libfuzzer-sys` harnesses (`fuzz/`).
@@ -135,12 +136,12 @@ Timings vary by CPU architecture, AES-NI/AVX2 support, and background load; run 
 # Formatting, strict Clippy lints, full test suite (KATs + golden vectors + CLI + proptest)
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
+cargo test --locked --all-targets
 cargo build --release
 ```
 
 ### Coverage-Guided Fuzzing (`cargo-fuzz`, Nightly Linux/macOS)
-The root suite runs deterministic **property-based testing** via `proptest` (`600` cases per target = `4,200` cases total in [`tests/fuzz_parsers.rs`](tests/fuzz_parsers.rs)). For continuous coverage-guided fuzzing with `libFuzzer`, standalone targets live under [`fuzz/`](fuzz/) (excluded from the root workspace):
+The root suite runs deterministic **property-based testing** via `proptest` (`600` cases per target = `4,200` cases total in [`tests/fuzz_parsers.rs`](tests/fuzz_parsers.rs)). Standalone `libFuzzer` harness targets (`fuzz_pqk2`, `fuzz_pqv4`, `fuzz_pqs1`) are provided under [`fuzz/`](fuzz/) (excluded from the root workspace) for manual nightly runs—note they are **not continuously fuzzed in CI yet**:
 
 ```bash
 cargo install cargo-fuzz

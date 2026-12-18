@@ -72,7 +72,7 @@ pub const ENVELOPE_FOOTER_LEN: usize = 4 + COMPOSITE_SIG_LEN; // 3,377 bytes
 
 const STREAM_KEY_DOMAIN: &[u8] = b"PQVAULT-V4-STREAM-KEY";
 
-/// Verification outcome reported after `open_stream` / `open_file`.
+/// Verification outcome reported after [`open_file_verified`] / [`open_reader_to_writer_verified`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureStatus {
     /// Envelope was signed and strictly verified against the expected `--verify` key
@@ -442,9 +442,13 @@ pub fn seal_stream_with_chunk_size<R: Read, W: Write>(
 
 /// Single-pass, constant-RAM streaming verify-and-decrypt for a `PQV4` stream (`R: Read` — no `Seek`).
 ///
-/// Callers targeting persistent files or `stdout` MUST spool into a `0600` temporary file via
-/// [`open_reader_to_file`] or [`open_reader_to_stdout`] so unverified or tampered bytes are never committed.
-pub fn open_stream<R: Read, W: Write>(
+/// # Security Warning
+/// Because encryption is streamed single-pass before the trailing `PQVS` composite signature at EOF
+/// can be verified, this internal helper writes decrypted plaintext into `writer` *before* EOF
+/// signature authentication completes. External callers MUST use [`open_file_verified`],
+/// [`open_reader_to_file_verified`], [`open_reader_to_writer_verified`], or [`open_bytes`] so no
+/// unverified plaintext is ever committed or emitted.
+pub(crate) fn open_stream_unverified<R: Read, W: Write>(
     recipient_sk: &HybridPrivateKey,
     reader: &mut R,
     writer: &mut W,
@@ -628,7 +632,7 @@ pub fn seal_file(
 
 /// Verify and stream-decrypt `reader` single-pass into a `0600` temp file, syncing and
 /// atomically committing to `out_path` ONLY after full authentication succeeds.
-pub fn open_reader_to_file<R: Read>(
+pub fn open_reader_to_file_verified<R: Read>(
     recipient_sk: &HybridPrivateKey,
     reader: &mut R,
     out_path: &Path,
@@ -639,7 +643,7 @@ pub fn open_reader_to_file<R: Read>(
     let (temp_file, mut guard, temp_path) = create_temp_alongside(out_path, FileAccess::Secret)?;
     let (sig_status, out_len) = {
         let mut writer = BufWriter::with_capacity(DEFAULT_CHUNK_SIZE, temp_file);
-        let status = open_stream(recipient_sk, reader, &mut writer, expected_signer)?;
+        let status = open_stream_unverified(recipient_sk, reader, &mut writer, expected_signer)?;
         let file = writer
             .into_inner()
             .map_err(|e| PqVaultError::Io(e.into_error()))?;
@@ -654,7 +658,7 @@ pub fn open_reader_to_file<R: Read>(
 
 /// Verify and stream-decrypt `in_path` into a `0600` sibling temp file, atomically
 /// committing to `out_path` only on 100% success.
-pub fn open_file(
+pub fn open_file_verified(
     recipient_sk: &HybridPrivateKey,
     in_path: &Path,
     out_path: &Path,
@@ -664,11 +668,12 @@ pub fn open_file(
     ensure_can_write(out_path, force)?;
     let in_file = File::open(in_path)?;
     let mut reader = BufReader::with_capacity(DEFAULT_CHUNK_SIZE, in_file);
-    open_reader_to_file(recipient_sk, &mut reader, out_path, expected_signer, force)
+    open_reader_to_file_verified(recipient_sk, &mut reader, out_path, expected_signer, force)
 }
 
-/// Verify and decrypt `reader` into a `0600` temp file first, emitting plaintext to `stdout_writer`
-/// ONLY after every chunk AEAD tag AND the composite signature verify cleanly.
+/// Verify and decrypt `reader` into an ephemeral `0600` temp file in `$TMPDIR` first,
+/// emitting plaintext to `stdout_writer` ONLY after every chunk AEAD tag AND the composite
+/// signature verify cleanly.
 pub fn open_reader_to_writer_verified<R: Read, W: Write>(
     recipient_sk: &HybridPrivateKey,
     reader: &mut R,
@@ -679,11 +684,10 @@ pub fn open_reader_to_writer_verified<R: Read, W: Write>(
     let (temp_file, _guard, _temp_path) = create_temp_in_dir(&temp_root, FileAccess::Secret)?;
 
     let mut writer = BufWriter::with_capacity(DEFAULT_CHUNK_SIZE, temp_file);
-    let status = open_stream(recipient_sk, reader, &mut writer, expected_signer)?;
+    let status = open_stream_unverified(recipient_sk, reader, &mut writer, expected_signer)?;
     let mut file = writer
         .into_inner()
         .map_err(|e| PqVaultError::Io(e.into_error()))?;
-    file.sync_all()?;
     let out_len = file.metadata()?.len();
     file.seek(SeekFrom::Start(0))?;
 
@@ -721,7 +725,7 @@ pub fn open_bytes(
     let mut reader = Cursor::new(raw_envelope);
     let mut plaintext = Zeroizing::new(Vec::new());
     let signature_status =
-        open_stream(recipient_sk, &mut reader, &mut *plaintext, expected_signer)?;
+        open_stream_unverified(recipient_sk, &mut reader, &mut *plaintext, expected_signer)?;
     Ok(DecryptedEnvelope {
         plaintext,
         signature_status,
@@ -880,7 +884,7 @@ mod tests {
         let out_path = dir.join("recovered.bin");
         fs::write(&bad_in_path, &bad_ed_sig).expect("write bad pqv");
 
-        let res = open_file(
+        let res = open_file_verified(
             &bob_sk,
             &bad_in_path,
             &out_path,

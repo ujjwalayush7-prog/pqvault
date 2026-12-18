@@ -38,10 +38,27 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run test suite
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
 
       - name: Build release binary
         run: cargo build --release
+
+  msrv:
+    name: MSRV Check (1.89.0)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust MSRV (1.89.0)
+        uses: dtolnay/rust-toolchain@1.89.0
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test on MSRV with Cargo.lock
+        run: cargo test --locked --all-targets
 
   audit:
     name: Security Advisory Audit
@@ -49,9 +66,12 @@ jobs:
     permissions:
       contents: read
       checks: write
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run RustSec Audit
+        uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-

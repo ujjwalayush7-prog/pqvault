@@ -110,11 +110,23 @@ pub(crate) fn create_temp_alongside(
     create_temp_in_dir(parent, access)
 }
 
+#[cfg(unix)]
+fn sync_parent_dir(target: &Path) -> Result<()> {
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir = File::open(parent)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
 /// Commit a synced, closed temporary file to `target`.
 ///
 /// When `force == false`, uses atomic `hard_link` first so concurrent creation of `target`
 /// cannot be silently clobbered (falling back cleanly only if the filesystem lacks hard links).
 /// When `force == true`, atomically replaces `target` via `fs::rename`.
+/// On Unix, fsyncs the parent directory after committing the directory entry update.
 pub(crate) fn commit_temp_file(
     temp_path: &Path,
     target: &Path,
@@ -127,6 +139,8 @@ pub(crate) fn commit_temp_file(
             Ok(()) => {
                 let _ = fs::remove_file(temp_path);
                 guard.disarm();
+                #[cfg(unix)]
+                sync_parent_dir(target)?;
                 return Ok(());
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -146,6 +160,8 @@ pub(crate) fn commit_temp_file(
 
     fs::rename(temp_path, target)?;
     guard.disarm();
+    #[cfg(unix)]
+    sync_parent_dir(target)?;
     Ok(())
 }
 

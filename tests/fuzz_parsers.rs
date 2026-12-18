@@ -315,15 +315,20 @@ proptest! {
         let (enc_pk, enc_sk) = fixture_enc_keys();
         let (sign_pk, sign_sk) = fixture_sign_keys();
 
-        // PQV3 signed streaming round-trip
+        // PQV4 signed streaming verified round-trip (via spooled writer)
         let mut sealed = Vec::new();
         let mut cur_in = Cursor::new(&payload);
         seal_stream_with_chunk_size(enc_pk, &mut cur_in, &mut sealed, Some(sign_sk), chunk_size)
             .expect("seal_stream");
         let mut dec_out = Vec::new();
         let mut cur_sealed = Cursor::new(&sealed);
-        let status = envelope::open_stream(enc_sk, &mut cur_sealed, &mut dec_out, Some(sign_pk))
-            .expect("open_stream");
+        let (_, status) = envelope::open_reader_to_writer_verified(
+            enc_sk,
+            &mut cur_sealed,
+            &mut dec_out,
+            Some(sign_pk),
+        )
+        .expect("open_reader_to_writer_verified");
         prop_assert_eq!(status, envelope::SignatureStatus::Verified);
         prop_assert_eq!(&dec_out, &payload);
 

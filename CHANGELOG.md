@@ -2,6 +2,19 @@
 
 All notable changes to `pqvault` are documented in this file.
 
+## [0.4.1] - 2026-12-18
+
+### Security & Hardening
+- **Passphrase file `0600` enforcement (Unix):** `--passphrase-file`, `--enc-passphrase-file`, `--sign-passphrase-file`, and `--new-passphrase-file` refuse files with group or world permissions (`mode & 0o077 != 0`).
+- **Crash-durable Unix commits:** `commit_temp_file` calls `sync_all()` on the parent directory (`#[cfg(unix)]`) after atomic hard-link or rename so directory entries are durable alongside file data.
+- **Safer library API surface:** Made `open_file_verified`, `open_reader_to_file_verified`, and `open_reader_to_writer_verified` the primary public decryption APIs and restricted raw `open_stream_unverified` to `pub(crate)`.
+- **Transactional `keygen` cleanup:** Partial non-force keypair generation best-effort deletes earlier files written in the same call if a subsequent file write fails.
+
+### Changed & Docs
+- **Optimized `decrypt --out -` spooling:** Removed redundant `sync_all()` on the ephemeral `$TMPDIR` spool file and documented `$TMPDIR` space and `SIGKILL` cleanup trade-offs in `README.md` and `SECURITY.md`.
+- **CI MSRV & RustSec permissions:** Added an `MSRV` job (`1.89.0`, `cargo test --locked --all-targets`) and explicit `contents: read` / `checks: write` permissions on the `audit` job in `.github/workflows/ci.yml`.
+- **Clarified fuzzing & security posture:** Documented that standalone `cargo-fuzz` targets under `fuzz/` are provided for manual nightly `libFuzzer` runs (not continuously fuzzed in CI).
+
 ## [0.4.0] - 2026-12-18
 
 ### Security & Breaking Changes
