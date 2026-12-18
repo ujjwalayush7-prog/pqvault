@@ -46,12 +46,12 @@ jobs:
   audit:
     name: Security Advisory Audit
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+      checks: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Run RustSec Audit
-        uses: rustsec/audit-check@v2
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
