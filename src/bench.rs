@@ -1,6 +1,6 @@
 //! Local micro-benchmark suite comparing IETF X-Wing (`draft-11`),
 //! RFC 10073 composite `id-MLDSA65-Ed25519-SHA512` signatures, and
-//! 64 KiB chunked `PQV3` streaming throughput against 2048-bit RSA sizes.
+//! 64 KiB chunked `PQV4` streaming throughput against 2048-bit RSA sizes.
 
 use std::hint::black_box;
 use std::io::Cursor;
@@ -68,11 +68,11 @@ fn mib_per_sec(bytes: usize, elapsed: Duration) -> f64 {
     if secs > 0.0 { mib / secs } else { 0.0 }
 }
 
-/// Run X-Wing, composite ML-DSA-65 + Ed25519, and 4 MiB `PQV3` streaming throughput
+/// Run X-Wing, composite ML-DSA-65 + Ed25519, and 4 MiB `PQV4` streaming throughput
 /// benchmarks, printing latencies, throughput (MiB/s), and byte sizes vs. RSA-2048 & v2.
 pub fn run_benchmarks() -> Result<()> {
     println!(
-        "pqvault v3 benchmark ({BENCH_ITERATIONS} iters asymmetric, {STREAM_BENCH_ITERS} iters x 4 MiB streaming):"
+        "pqvault v4 benchmark ({BENCH_ITERATIONS} iters asymmetric, {STREAM_BENCH_ITERS} iters x 4 MiB streaming):"
     );
     println!("Note: Run with `cargo run --release -- bench` for optimized timings.\n");
 
@@ -211,7 +211,7 @@ pub fn run_benchmarks() -> Result<()> {
         Ok(())
     })?;
 
-    println!("\nPQV3 Streaming Throughput (4 MiB buffer, 64 KiB AES-256-GCM chunks):");
+    println!("\nPQV4 Streaming Throughput (4 MiB buffer, 64 KiB AES-256-GCM chunks):");
     println!(
         "{:<38} {:>12} {:>12} {:>12} {:>12}",
         "Stream Operation", "Median", "Throughput", "Min", "Max"
@@ -219,7 +219,7 @@ pub fn run_benchmarks() -> Result<()> {
     println!("{}", "-".repeat(90));
     println!(
         "{:<38} {:>12} {:>9.1} MiB/s {:>12} {:>12}",
-        "PQV3 Stream Seal (X-Wing + 64K GCM)",
+        "PQV4 Stream Seal (X-Wing + 64K GCM)",
         format_duration(enc_med),
         mib_per_sec(STREAM_BENCH_BYTES, enc_med),
         format_duration(enc_min),
@@ -227,7 +227,7 @@ pub fn run_benchmarks() -> Result<()> {
     );
     println!(
         "{:<38} {:>12} {:>9.1} MiB/s {:>12} {:>12}",
-        "PQV3 Stream Open (X-Wing + 64K GCM)",
+        "PQV4 Stream Open (X-Wing + 64K GCM)",
         format_duration(dec_med),
         mib_per_sec(STREAM_BENCH_BYTES, dec_med),
         format_duration(dec_min),
@@ -238,7 +238,7 @@ pub fn run_benchmarks() -> Result<()> {
     println!("\nWire & Key Size Trade-off vs. 2048-bit RSA Reference (and legacy v2):");
     println!(
         "{:<42} {:>12} {:>14} {:>10}",
-        "Artifact", "pqvault v3", "RSA-2048 (B)", "Ratio"
+        "Artifact", "pqvault v4", "RSA-2048 (B)", "Ratio"
     );
     println!("{}", "-".repeat(82));
     let size_rows = [
@@ -272,7 +272,7 @@ pub fn run_benchmarks() -> Result<()> {
             COMPOSITE_SIG_LEN,
             rsa_2048_bytes,
         ),
-        ("PQV3 Fixed Header", ENVELOPE_HEADER_LEN, rsa_2048_bytes),
+        ("PQV4 Fixed Header", ENVELOPE_HEADER_LEN, rsa_2048_bytes),
         (
             "Combined X-Wing Shared Secret",
             HYBRID_SHARED_SECRET_LEN,

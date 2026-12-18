@@ -1,7 +1,8 @@
 [package]
 name = "pqvault"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
+rust-version = "1.89"
 description = "Experimental post-quantum file encryption and signing CLI using IETF X-Wing (ML-KEM-768 + X25519) and RFC 10073 Composite ML-DSA-65 + Ed25519"
 license = "MIT OR Apache-2.0"
 keywords = ["post-quantum", "cryptography", "x-wing", "ml-kem", "ml-dsa"]
@@ -15,8 +16,8 @@ base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
 getrandom = "0.4.4"
-libcrux-ml-dsa = { version = "0.0.13", default-features = false, features = ["mldsa65", "std"] }
-libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768", "std"] }
+libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["mldsa65", "std"] }
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768", "std"] }
 rpassword = "7.5.5"
 sha2 = { version = "0.11.3", features = ["zeroize"] }
 sha3 = { version = "0.12.0", features = ["zeroize"] }

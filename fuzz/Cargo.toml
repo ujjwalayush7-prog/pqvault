@@ -1,0 +1,32 @@
+[package]
+name = "pqvault-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pqvault = { path = ".." }
+
+[[bin]]
+name = "fuzz_pqk2"
+path = "fuzz_targets/fuzz_pqk2.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pqv4"
+path = "fuzz_targets/fuzz_pqv4.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pqs1"
+path = "fuzz_targets/fuzz_pqs1.rs"
+doc = false
+bench = false

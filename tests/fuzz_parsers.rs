@@ -1,5 +1,5 @@
-//! Property-based fuzzing suite (`proptest`, 600 cases per target = 4,200 total) covering
-//! `PQK2` key parsers, `PQV3` streaming envelopes, `PQS1` detached signatures,
+//! Property-based testing suite (`proptest`, 600 cases per target = 4,200 total) covering
+//! `PQK2` key parsers, `PQV4` streaming envelopes, `PQS1` detached signatures,
 //! round-trip invariants, and cross-domain replay resistance.
 
 use std::io::Cursor;
@@ -15,8 +15,8 @@ use pqvault::detached::{
     sign_stream, verify_stream,
 };
 use pqvault::envelope::{
-    ENVELOPE_HEADER_LEN, OFF_CHUNK_SIZE, OFF_FLAGS, open_bytes, seal_bytes,
-    seal_stream_with_chunk_size,
+    CHUNK_FLAG_FINAL, CHUNK_RECORD_PREFIX_LEN, ENVELOPE_HEADER_LEN, OFF_CHUNK_SIZE, OFF_FLAGS,
+    open_bytes, seal_bytes, seal_stream_with_chunk_size,
 };
 use pqvault::kem::{self, HybridPrivateKey, HybridPublicKey};
 use pqvault::keys::{
@@ -81,7 +81,10 @@ fn arb_trusted_comment() -> impl Strategy<Value = String> {
         0..=128,
     )
     .prop_map(|chars| {
-        let mut s: String = chars.into_iter().collect();
+        let mut s: String = chars
+            .into_iter()
+            .filter(|c| pqvault::detached::validate_trusted_comment(&c.to_string()).is_ok())
+            .collect();
         while s.len() > MAX_COMMENT_LEN {
             s.pop();
         }
@@ -143,7 +146,7 @@ proptest! {
 }
 
 // ============================================================================
-// 2. PQV3 Envelope Parser Fuzzing (512+ cases)
+// 2. PQV4 Envelope Parser Property Testing (600 cases)
 // ============================================================================
 
 fn fixture_envelopes() -> &'static (Vec<u8>, Vec<u8>) {
@@ -169,7 +172,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(600))]
 
     #[test]
-    fn fuzz_pqv3_arbitrary_bytes_fail_cleanly(raw in proptest::collection::vec(any::<u8>(), 0..=4096)) {
+    fn fuzz_pqv4_arbitrary_bytes_fail_cleanly(raw in proptest::collection::vec(any::<u8>(), 0..=4096)) {
         let (_, enc_sk) = fixture_enc_keys();
         let (sign_pk, _) = fixture_sign_keys();
         assert!(open_bytes(enc_sk, &raw, None).is_err());
@@ -177,7 +180,7 @@ proptest! {
     }
 
     #[test]
-    fn fuzz_pqv3_mutated_envelopes_fail_cleanly(
+    fn fuzz_pqv4_mutated_envelopes_fail_cleanly(
         idx_a in any::<prop::sample::Index>(),
         xor_a in 1u8..=u8::MAX,
         trunc_frac in 0usize..=100usize,
@@ -212,10 +215,15 @@ proptest! {
         bad_cs[OFF_CHUNK_SIZE..OFF_CHUNK_SIZE + 4].copy_from_slice(&bad_chunk_size.to_be_bytes());
         assert!(open_bytes(enc_sk, &bad_cs, verifier).is_err());
 
-        // 5) Forged first chunk length prefix
+        // 5) Forged first chunk_flags and chunk length prefix
         let mut bad_cl = base.clone();
-        bad_cl[ENVELOPE_HEADER_LEN..ENVELOPE_HEADER_LEN + 4].copy_from_slice(&bad_chunk_len.to_be_bytes());
+        bad_cl[ENVELOPE_HEADER_LEN + 1..ENVELOPE_HEADER_LEN + CHUNK_RECORD_PREFIX_LEN]
+            .copy_from_slice(&bad_chunk_len.to_be_bytes());
         assert!(open_bytes(enc_sk, &bad_cl, verifier).is_err());
+
+        let mut bad_cf = base.clone();
+        bad_cf[ENVELOPE_HEADER_LEN] = CHUNK_FLAG_FINAL ^ 0x02;
+        assert!(open_bytes(enc_sk, &bad_cf, verifier).is_err());
     }
 }
 
@@ -299,7 +307,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(600))]
 
     #[test]
-    fn fuzz_pqv3_and_pqs1_round_trip_arbitrary_payloads_and_comments(
+    fn fuzz_pqv4_and_pqs1_round_trip_arbitrary_payloads_and_comments(
         payload in proptest::collection::vec(any::<u8>(), 0..=8192),
         comment in arb_trusted_comment(),
         chunk_size in prop_oneof![Just(4096usize), Just(65_536usize)],
@@ -333,18 +341,22 @@ proptest! {
 }
 
 #[test]
-fn cross_domain_replay_between_pqs1_and_pqv3_always_fails() {
+fn cross_domain_replay_between_pqs1_and_pqv4_always_fails() {
     use sha3::{Digest, Sha3_256};
 
     let (enc_pk, enc_sk) = fixture_enc_keys();
     let (sign_pk, sign_sk) = fixture_sign_keys();
     let payload = b"cross-domain-replay-test-payload";
 
-    // 1. Take a valid PQS1 signature and attempt to use it as a PQV3 envelope trailer
-    //    (even when PQS1 signs over the exact PQV3 transcript digest!).
+    // 1. Take a valid PQS1 signature and attempt to use it as a PQV4 envelope trailer
+    //    (even when PQS1 signs over the exact identity-bound PQV4 transcript digest!).
     let env = seal_bytes(enc_pk, payload, Some(sign_sk)).expect("seal");
     let trailer_start = env.len() - (4 + COMPOSITE_SIG_LEN);
-    let transcript_digest = Sha3_256::digest(&env[..trailer_start]);
+    let mut h = Sha3_256::new();
+    h.update(&env[..trailer_start]);
+    h.update(enc_pk.fingerprint_bytes());
+    h.update(sign_pk.fingerprint_bytes());
+    let transcript_digest = h.finalize();
 
     // Sign raw transcript_digest via PQS1
     let mut r_digest = Cursor::new(transcript_digest.as_slice());
@@ -359,7 +371,7 @@ fn cross_domain_replay_between_pqs1_and_pqv3_always_fails() {
         Err(PqVaultError::SignatureVerificationFailed)
     ));
 
-    // 2. Take a valid PQV3 signature produced over PQS1's exact metadata_digest,
+    // 2. Take a valid PQV4 signature produced over PQS1's exact metadata_digest,
     //    and splice it into a PQS1 container -> must fail strict context verification!
     let mut r_target = Cursor::new(payload);
     let valid_pqs1_pem = sign_stream(sign_sk, &mut r_target, Some("domain")).expect("pqs1 sign");
@@ -368,8 +380,8 @@ fn cross_domain_replay_between_pqs1_and_pqv3_always_fails() {
     let pqs1_meta_digest = Sha3_256::digest(&valid_pqs1_raw[..meta_end]);
     assert_eq!(pqs1_meta_digest.len(), FILE_DIGEST_LEN);
 
-    let pqv3_context_sig = sign::sign(sign_sk, &pqs1_meta_digest).expect("pqv3-context sign");
-    valid_pqs1_raw[meta_end..].copy_from_slice(pqv3_context_sig.as_bytes());
+    let pqv4_context_sig = sign::sign(sign_sk, &pqs1_meta_digest).expect("pqv4-context sign");
+    valid_pqs1_raw[meta_end..].copy_from_slice(pqv4_context_sig.as_bytes());
     let replayed_pqs1_pem = wrap_pem(DETACHED_PEM_LABEL, &valid_pqs1_raw);
 
     let mut r_check = Cursor::new(payload);

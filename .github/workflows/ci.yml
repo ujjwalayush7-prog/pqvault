@@ -42,3 +42,16 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release
+
+  audit:
+    name: Security Advisory Audit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run RustSec Audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

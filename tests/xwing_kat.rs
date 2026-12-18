@@ -83,7 +83,12 @@ fn ietf_xwing_official_kats_match_byte_for_byte() {
             "{}: pk mismatch",
             kat.name
         );
-        assert_eq!(sk.seed(), &seed, "{}: sk seed mismatch", kat.name);
+        assert_eq!(
+            &*sk.to_zeroizing_bytes(),
+            seed.as_slice(),
+            "{}: sk seed mismatch",
+            kat.name
+        );
 
         let (ct, enc_ss) =
             encapsulate_with_seed(&pk, eseed).expect("encapsulate_with_seed should succeed");

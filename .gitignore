@@ -6,5 +6,6 @@ keys/
 *.pqsig
 _live_test/
 *.tmp
+*.proptest-regressions
 .DS_Store
 Thumbs.db

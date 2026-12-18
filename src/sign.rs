@@ -60,8 +60,8 @@ pub const COMPOSITE_PREFIX: &[u8; 32] = b"CompositeAlgorithmSignatures2025";
 /// `"COMPSIG-MLDSA65-Ed25519-SHA512"` (OID `1.3.6.1.5.5.7.6.48`).
 pub const COMPOSITE_LABEL: &[u8; 30] = b"COMPSIG-MLDSA65-Ed25519-SHA512";
 
-/// Application context (`ctx`) for `PQV3` streaming SHA3-256 transcripts (`len <= 255`).
-pub const STREAM_SIGNING_CONTEXT: &[u8] = b"pqvault-v3-composite-stream";
+/// Application context (`ctx`) for `PQV4` streaming SHA3-256 transcripts (`len <= 255`).
+pub const STREAM_SIGNING_CONTEXT: &[u8] = b"pqvault-v4-composite-stream";
 
 /// Composite `id-MLDSA65-Ed25519-SHA512` public key (`1,984 B`: `mldsa65_pk || ed25519_pk`).
 #[derive(Clone, PartialEq, Eq)]
@@ -73,7 +73,7 @@ pub struct SigningPublicKey {
 /// stored in a `Zeroizing<[u8; 64]>` buffer cleared on drop.
 #[derive(Clone)]
 pub struct SigningPrivateKey {
-    pub seed: Zeroizing<[u8; COMPOSITE_SIGN_SEED_LEN]>,
+    seed: Zeroizing<[u8; COMPOSITE_SIGN_SEED_LEN]>,
 }
 
 impl Zeroize for SigningPrivateKey {
@@ -87,8 +87,8 @@ impl ZeroizeOnDrop for SigningPrivateKey {}
 /// Expanded component signing keys derived deterministically on demand from [`SigningPrivateKey`].
 /// Both ML-DSA-65 (`4,032 B`) and Ed25519 (`32 B`) secrets are zeroized on drop.
 pub struct ExpandedSigningKey {
-    pub mldsa_sk: MLDSA65SigningKey,
-    pub ed25519_sk: Ed25519SigningKey,
+    pub(crate) mldsa_sk: MLDSA65SigningKey,
+    pub(crate) ed25519_sk: Ed25519SigningKey,
     pub pk: SigningPublicKey,
 }
 
@@ -145,7 +145,8 @@ impl SigningPrivateKey {
         }
     }
 
-    pub fn seed(&self) -> &[u8; COMPOSITE_SIGN_SEED_LEN] {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn seed(&self) -> &[u8; COMPOSITE_SIGN_SEED_LEN] {
         &self.seed
     }
 
@@ -254,12 +255,15 @@ pub fn generate_keypair() -> Result<(SigningPublicKey, SigningPrivateKey)> {
     Ok(keygen_from_seed(*seed))
 }
 
-/// Sign `message` with composite `id-MLDSA65-Ed25519-SHA512` under domain `context` (`len <= 255`).
-pub fn sign_with_context(
+/// Deterministically sign `message` with composite `id-MLDSA65-Ed25519-SHA512`
+/// under `context` (`len <= 255`) using caller-supplied ML-DSA signing randomness.
+pub fn sign_with_context_and_rand(
     sk: &SigningPrivateKey,
     message: &[u8],
     context: &[u8],
+    mldsa_rand: [u8; SIGNING_RANDOMNESS_SIZE],
 ) -> Result<CompositeSignature> {
+    let rand_buf = Zeroizing::new(mldsa_rand);
     let m_prime = build_message_representative(message, context).ok_or_else(|| {
         PqVaultError::SigningFailed(format!(
             "signing context length {} exceeds 255 bytes",
@@ -269,9 +273,6 @@ pub fn sign_with_context(
 
     let expanded = expand_signing_key(sk);
 
-    let mut rand_buf = Zeroizing::new([0u8; SIGNING_RANDOMNESS_SIZE]);
-    fill_os_random(&mut *rand_buf)?;
-
     let mldsa_sig = ml_dsa_65::sign(&expanded.mldsa_sk, &m_prime, COMPOSITE_LABEL, *rand_buf)
         .map_err(|e| PqVaultError::SigningFailed(format!("{e:?}")))?;
     let ed_sig = expanded.ed25519_sk.sign(&m_prime);
@@ -280,6 +281,17 @@ pub fn sign_with_context(
     sig_bytes[..ML_DSA_65_SIG_LEN].copy_from_slice(mldsa_sig.as_ref());
     sig_bytes[ML_DSA_65_SIG_LEN..].copy_from_slice(&ed_sig.to_bytes());
     Ok(CompositeSignature { bytes: sig_bytes })
+}
+
+/// Sign `message` with composite `id-MLDSA65-Ed25519-SHA512` under domain `context` (`len <= 255`).
+pub fn sign_with_context(
+    sk: &SigningPrivateKey,
+    message: &[u8],
+    context: &[u8],
+) -> Result<CompositeSignature> {
+    let mut rand_buf = Zeroizing::new([0u8; SIGNING_RANDOMNESS_SIZE]);
+    fill_os_random(&mut *rand_buf)?;
+    sign_with_context_and_rand(sk, message, context, *rand_buf)
 }
 
 /// Verify an RFC 10073 `id-MLDSA65-Ed25519-SHA512` composite signature strictly.

@@ -1,45 +1,54 @@
-//! Constant-RAM 64 KiB chunked streaming binary envelope (`PQV3`) with
-//! STREAM-style AES-256-GCM chunks and optional RFC 10073 composite
-//! ML-DSA-65 + Ed25519 signature trailers.
+//! Single-pass, constant-RAM 64 KiB chunked streaming binary envelope (`PQV4`) with
+//! self-delimiting STREAM-style AES-256-GCM chunks and optional RFC 10073 composite
+//! ML-DSA-65 + Ed25519 signature trailers bound to both sender and recipient identities.
 //!
-//! Format (`PQV3`):
+//! Format (`PQV4`):
 //!   1. Header (`1,146` bytes):
-//!      `[0..4]`       Magic: `b"PQV3"` (4 B)
-//!      `[4]`          Version: `0x03` (1 B)
+//!      `[0..4]`       Magic: `b"PQV4"` (4 B)
+//!      `[4]`          Version: `0x04` (1 B)
 //!      `[5]`          Flags: bit 0 (`0x01`) = signed; bits 1..7 must be 0 (1 B)
 //!      `[6..10]`      Chunk size (`u32` BE, default `65,536`, valid `4096..=1048576`) (4 B)
 //!      `[10..1130]`   X-Wing ciphertext (`1,120 B`: `ct_M || ct_X`)
 //!      `[1130..1146]` File salt (`16 B` OS random)
 //!   2. Payload key & header hash:
-//!      `payload_key = SHA3-256(b"PQVAULT-V3-STREAM-KEY" || xwing_ss || file_salt)`
+//!      `payload_key = SHA3-256(b"PQVAULT-V4-STREAM-KEY" || xwing_ss || file_salt)`
 //!      `header_hash = SHA3-256(header_bytes)`
-//!   3. Chunks (1 or more; even a 0-byte file emits 1 final empty chunk):
-//!      Record: `enc_len (u32 BE) || AES-256-GCM(payload_key, nonce_i, AAD_i, pt_i)`
-//!      Nonce:  `[0u8; 3] || chunk_index (u64 BE) || final_flag (0x00 or 0x01)`
-//!      AAD:    `header_hash (32 B) || chunk_index (u64 BE) || final_flag (0x00 or 0x01)`
+//!   3. Self-delimiting chunks (1 or more; even a 0-byte file emits 1 final empty chunk):
+//!      Record: `chunk_flags (1 B: 0x00 intermediate | 0x01 final) || enc_len (u32 BE) || AES-256-GCM(payload_key, nonce_i, AAD_i, pt_i)`
+//!      Nonce:  `[0u8; 3] || chunk_index (u64 BE) || chunk_flags (0x00 or 0x01)`
+//!      AAD:    `header_hash (32 B) || chunk_index (u64 BE) || chunk_flags (0x00 or 0x01)`
 //!   4. Optional trailer (when `FLAG_SIGNED` is set, `3,377` bytes):
-//!      `b"PQVS" (4 B) || CompositeSign(sk, ctx="pqvault-v3-composite-stream", SHA3-256(transcript))`
+//!      `b"PQVS" (4 B) || CompositeSign(sk, ctx="pqvault-v4-composite-stream", SHA3-256(envelope_transcript_bytes || recipient_fp (16 B) || sender_fp (16 B)))`
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use aes_gcm::aead::AeadInOut;
-use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use libcrux_ml_dsa::SIGNING_RANDOMNESS_SIZE;
 use sha3::{Digest, Sha3_256};
 use zeroize::Zeroizing;
 
+use crate::fs_util::{
+    FileAccess, commit_temp_file, create_temp_alongside, create_temp_in_dir, ensure_can_write,
+};
 use crate::kem::{self, HybridPrivateKey, HybridPublicKey, XWING_CT_LEN};
 use crate::sign::{
     self, COMPOSITE_SIG_LEN, CompositeSignature, SigningPrivateKey, SigningPublicKey,
 };
 use crate::{PqVaultError, Result, fill_os_random};
 
-pub const ENVELOPE_MAGIC: [u8; 4] = *b"PQV3";
+pub const ENVELOPE_MAGIC: [u8; 4] = *b"PQV4";
 pub const LEGACY_PQV2_MAGIC: [u8; 4] = *b"PQV2";
-pub const ENVELOPE_VERSION: u8 = 0x03;
+pub const LEGACY_PQV3_MAGIC: [u8; 4] = *b"PQV3";
+pub const ENVELOPE_VERSION: u8 = 0x04;
 pub const FLAG_NONE: u8 = 0x00;
 pub const FLAG_SIGNED: u8 = 0x01;
+
+pub const CHUNK_FLAG_INTERMEDIATE: u8 = 0x00;
+pub const CHUNK_FLAG_FINAL: u8 = 0x01;
+pub const CHUNK_RECORD_PREFIX_LEN: usize = 5; // 1 B chunk_flags + 4 B enc_len BE
 
 pub const DEFAULT_CHUNK_SIZE: usize = 65_536;
 pub const MIN_CHUNK_SIZE: usize = 4_096;
@@ -48,7 +57,7 @@ pub const MAX_CHUNK_SIZE: usize = 1_048_576;
 pub const FILE_SALT_LEN: usize = 16;
 pub const AEAD_NONCE_LEN: usize = 12;
 pub const AEAD_TAG_LEN: usize = 16;
-pub const CHUNK_AAD_LEN: usize = 32 + 8 + 1; // header_hash || chunk_index || final_flag
+pub const CHUNK_AAD_LEN: usize = 32 + 8 + 1; // header_hash || chunk_index || chunk_flags
 
 pub const OFF_MAGIC: usize = 0;
 pub const OFF_VERSION: usize = 4;
@@ -61,14 +70,15 @@ pub const ENVELOPE_HEADER_LEN: usize = OFF_FILE_SALT + FILE_SALT_LEN; // 1,146 b
 pub const FOOTER_MAGIC: [u8; 4] = *b"PQVS";
 pub const ENVELOPE_FOOTER_LEN: usize = 4 + COMPOSITE_SIG_LEN; // 3,377 bytes
 
-const STREAM_KEY_DOMAIN: &[u8] = b"PQVAULT-V3-STREAM-KEY";
+const STREAM_KEY_DOMAIN: &[u8] = b"PQVAULT-V4-STREAM-KEY";
 
 /// Verification outcome reported after `open_stream` / `open_file`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureStatus {
-    /// Envelope was signed and verified against the supplied `--verify` key.
+    /// Envelope was signed and strictly verified against the expected `--verify` key
+    /// AND both recipient and sender identities matched the signed transcript.
     Verified,
-    /// Envelope carries a signature, but no `--verify` key was supplied.
+    /// Envelope carries a signature, but `--no-verify` was explicitly passed.
     PresentUnverified,
     /// Envelope is unsigned.
     Unsigned,
@@ -80,8 +90,8 @@ pub struct DecryptedEnvelope {
     pub signature_status: SignatureStatus,
 }
 
-/// Parsed `PQV3` fixed header (`1,146` bytes).
-pub struct Pqv3Header {
+/// Parsed `PQV4` fixed header (`1,146` bytes).
+pub struct Pqv4Header {
     pub raw: [u8; ENVELOPE_HEADER_LEN],
     pub flags: u8,
     pub chunk_size: usize,
@@ -89,25 +99,31 @@ pub struct Pqv3Header {
     pub file_salt: [u8; FILE_SALT_LEN],
 }
 
-impl Pqv3Header {
+impl Pqv4Header {
     pub fn is_signed(&self) -> bool {
         (self.flags & FLAG_SIGNED) != 0
     }
 
     pub fn parse(raw: [u8; ENVELOPE_HEADER_LEN]) -> Result<Self> {
-        if raw[OFF_MAGIC..OFF_VERSION] == LEGACY_PQV2_MAGIC {
+        let magic = &raw[OFF_MAGIC..OFF_VERSION];
+        if magic == LEGACY_PQV2_MAGIC {
             return Err(PqVaultError::InvalidEnvelope(
-                "unsupported legacy envelope version PQV2 (0x02); expected PQV3 (0x03)".into(),
+                "unsupported legacy envelope version PQV2 (0x02); expected PQV4 (0x04)".into(),
             ));
         }
-        if raw[OFF_MAGIC..OFF_VERSION] != ENVELOPE_MAGIC {
+        if magic == LEGACY_PQV3_MAGIC {
             return Err(PqVaultError::InvalidEnvelope(
-                "invalid magic bytes (expected PQV3)".into(),
+                "unsupported legacy envelope version PQV3 (0x03); expected PQV4 (0x04)".into(),
+            ));
+        }
+        if magic != ENVELOPE_MAGIC {
+            return Err(PqVaultError::InvalidEnvelope(
+                "invalid magic bytes (expected PQV4)".into(),
             ));
         }
         if raw[OFF_VERSION] != ENVELOPE_VERSION {
             return Err(PqVaultError::InvalidEnvelope(format!(
-                "unsupported envelope version 0x{:02x} (expected 0x03)",
+                "unsupported envelope version 0x{:02x} (expected 0x04)",
                 raw[OFF_VERSION]
             )));
         }
@@ -188,7 +204,7 @@ fn build_chunk_aad(
     aad
 }
 
-/// Fill up to `buf.len()` bytes unless EOF is reached first.
+/// Fill up to `buf.len()` bytes unless clean EOF is reached first.
 fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
@@ -202,77 +218,194 @@ fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     Ok(total)
 }
 
-/// Peek a single lookahead byte (handling `EINTR`). Returns `None` on clean EOF.
-fn read_one_lookahead<R: Read>(reader: &mut R) -> io::Result<Option<u8>> {
-    let mut byte = [0u8; 1];
-    loop {
-        match reader.read(&mut byte) {
-            Ok(0) => return Ok(None),
-            Ok(1) => return Ok(Some(byte[0])),
-            Ok(_) => unreachable!(),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
+/// Write a single encrypted chunk record (`chunk_flags || enc_len_be || ct_and_tag`)
+/// and update `transcript` + `bytes_written` via checked arithmetic.
+#[allow(clippy::too_many_arguments)]
+fn emit_chunk_record<W: Write>(
+    cipher: &Aes256Gcm,
+    header_hash: &[u8; 32],
+    chunk_index: u64,
+    chunk_flags: u8,
+    plain_chunk: &mut Zeroizing<Vec<u8>>,
+    writer: &mut W,
+    transcript: &mut Option<Sha3_256>,
+    bytes_written: &mut u64,
+) -> Result<()> {
+    let nonce_bytes = build_chunk_nonce(chunk_index, chunk_flags);
+    let aad = build_chunk_aad(header_hash, chunk_index, chunk_flags);
+    cipher
+        .encrypt_in_place(&Nonce::from(nonce_bytes), &aad, &mut **plain_chunk)
+        .map_err(|_| PqVaultError::EncryptionFailed)?;
+
+    let enc_len_u32 =
+        u32::try_from(plain_chunk.len()).map_err(|_| PqVaultError::EncryptionFailed)?;
+    let enc_len_be = enc_len_u32.to_be_bytes();
+
+    writer.write_all(&[chunk_flags])?;
+    writer.write_all(&enc_len_be)?;
+    writer.write_all(plain_chunk)?;
+
+    let record_len = u64::try_from(CHUNK_RECORD_PREFIX_LEN)
+        .ok()
+        .and_then(|p| p.checked_add(u64::from(enc_len_u32)))
+        .ok_or(PqVaultError::EncryptionFailed)?;
+    *bytes_written = bytes_written
+        .checked_add(record_len)
+        .ok_or(PqVaultError::EncryptionFailed)?;
+
+    if let Some(h) = transcript.as_mut() {
+        h.update([chunk_flags]);
+        h.update(enc_len_be);
+        h.update(&**plain_chunk);
     }
+    Ok(())
 }
 
-/// RAII guard that removes a temporary file unless explicitly disarmed after atomic rename.
-struct TempFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+/// Deterministic `PQV4` streaming encryption for golden-vector testing and OS-RNG delegation.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_stream_deterministic<R: Read, W: Write>(
+    recipient_pk: &HybridPublicKey,
+    reader: &mut R,
+    writer: &mut W,
+    signer_sk: Option<&SigningPrivateKey>,
+    chunk_size: usize,
+    enc_eseed: [u8; 64],
+    file_salt: [u8; FILE_SALT_LEN],
+    sign_rand: Option<[u8; SIGNING_RANDOMNESS_SIZE]>,
+) -> Result<u64> {
+    if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size) {
+        return Err(PqVaultError::InvalidEnvelope(format!(
+            "chunk_size {chunk_size} out of safe bounds [{MIN_CHUNK_SIZE}, {MAX_CHUNK_SIZE}]"
+        )));
     }
+    let chunk_size_u32 = u32::try_from(chunk_size)
+        .map_err(|_| PqVaultError::InvalidEnvelope("chunk_size overflows u32".into()))?;
 
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
+    let (hybrid_ct, xwing_ss) = kem::encapsulate_with_seed(recipient_pk, enc_eseed)?;
+    let recipient_fp = recipient_pk.fingerprint_bytes();
 
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(ref path) = self.path {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
+    let sender_info = signer_sk.map(|sk| {
+        let expanded = sign::expand_signing_key(sk);
+        (sk, expanded.pk.fingerprint_bytes())
+    });
 
-fn create_temp_alongside(target: &Path) -> Result<(File, PathBuf)> {
-    let parent = match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
+    let payload_key = derive_stream_key(&xwing_ss, &file_salt);
+    let flags = if sender_info.is_some() {
+        FLAG_SIGNED
+    } else {
+        FLAG_NONE
     };
-    fs::create_dir_all(parent)?;
 
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let mut rnd = [0u8; 8];
-        fill_os_random(&mut rnd)?;
-        let suffix = u64::from_le_bytes(rnd);
-        let candidate = parent.join(format!(".pqvault.tmp.{pid}.{suffix:016x}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => return Ok((file, candidate)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(PqVaultError::Io(e)),
+    let mut header = [0u8; ENVELOPE_HEADER_LEN];
+    header[OFF_MAGIC..OFF_VERSION].copy_from_slice(&ENVELOPE_MAGIC);
+    header[OFF_VERSION] = ENVELOPE_VERSION;
+    header[OFF_FLAGS] = flags;
+    header[OFF_CHUNK_SIZE..OFF_XWING_CT].copy_from_slice(&chunk_size_u32.to_be_bytes());
+    header[OFF_XWING_CT..OFF_FILE_SALT].copy_from_slice(&hybrid_ct.to_bytes());
+    header[OFF_FILE_SALT..ENVELOPE_HEADER_LEN].copy_from_slice(&file_salt);
+
+    writer.write_all(&header)?;
+    let mut bytes_written = ENVELOPE_HEADER_LEN as u64;
+
+    let mut transcript = sender_info.as_ref().map(|_| {
+        let mut h = Sha3_256::new();
+        h.update(header);
+        h
+    });
+
+    let header_hash = compute_header_hash(&header);
+    let cipher =
+        Aes256Gcm::new_from_slice(&*payload_key).map_err(|_| PqVaultError::EncryptionFailed)?;
+
+    let capacity = chunk_size
+        .checked_add(AEAD_TAG_LEN)
+        .ok_or_else(|| PqVaultError::InvalidEnvelope("chunk buffer capacity overflow".into()))?;
+    let mut cur_buf = Zeroizing::new(Vec::with_capacity(capacity));
+    let mut next_buf = Zeroizing::new(Vec::with_capacity(capacity));
+
+    cur_buf.resize(chunk_size, 0);
+    let mut cur_len = read_up_to(reader, &mut cur_buf[..chunk_size])?;
+    let mut chunk_index: u64 = 0;
+
+    if cur_len == 0 {
+        // 0-byte empty stream emits 1 final empty chunk (index 0, flag 0x01).
+        cur_buf.clear();
+        emit_chunk_record(
+            &cipher,
+            &header_hash,
+            0,
+            CHUNK_FLAG_FINAL,
+            &mut cur_buf,
+            writer,
+            &mut transcript,
+            &mut bytes_written,
+        )?;
+    } else {
+        loop {
+            cur_buf.truncate(cur_len);
+            let next_len = if cur_len == chunk_size {
+                next_buf.resize(chunk_size, 0);
+                read_up_to(reader, &mut next_buf[..chunk_size])?
+            } else {
+                0
+            };
+
+            let chunk_flags = if next_len > 0 {
+                CHUNK_FLAG_INTERMEDIATE
+            } else {
+                CHUNK_FLAG_FINAL
+            };
+
+            emit_chunk_record(
+                &cipher,
+                &header_hash,
+                chunk_index,
+                chunk_flags,
+                &mut cur_buf,
+                writer,
+                &mut transcript,
+                &mut bytes_written,
+            )?;
+
+            if chunk_flags == CHUNK_FLAG_FINAL {
+                break;
+            }
+            chunk_index = chunk_index
+                .checked_add(1)
+                .ok_or(PqVaultError::EncryptionFailed)?;
+            std::mem::swap(&mut cur_buf, &mut next_buf);
+            cur_len = next_len;
         }
     }
 
-    Err(PqVaultError::Io(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique temporary file",
-    )))
+    if let (Some((sk, sender_fp)), Some(mut hasher)) = (sender_info, transcript) {
+        hasher.update(recipient_fp);
+        hasher.update(sender_fp);
+        let digest = hasher.finalize();
+
+        let signature = match sign_rand {
+            Some(r) => {
+                sign::sign_with_context_and_rand(sk, &digest, sign::STREAM_SIGNING_CONTEXT, r)?
+            }
+            None => sign::sign(sk, &digest)?,
+        };
+
+        writer.write_all(&FOOTER_MAGIC)?;
+        writer.write_all(signature.as_bytes())?;
+        let footer_u64 =
+            u64::try_from(ENVELOPE_FOOTER_LEN).map_err(|_| PqVaultError::EncryptionFailed)?;
+        bytes_written = bytes_written
+            .checked_add(footer_u64)
+            .ok_or(PqVaultError::EncryptionFailed)?;
+    }
+
+    Ok(bytes_written)
 }
 
-/// Stream-encrypt plaintext from `reader` into `writer` using `PQV3` (`64 KiB` chunks).
+/// Stream-encrypt plaintext from `reader` into `writer` using `PQV4` (`64 KiB` chunks).
 ///
-/// Uses constant ~128 KiB RAM regardless of input size and optionally appends a
-/// streaming SHA3-256 + RFC 10073 composite signature trailer (`b"PQVS" || signature`).
+/// Uses constant ~192 KiB RAM regardless of input size and optionally appends a
+/// streaming SHA3-256 + RFC 10073 composite signature trailer bound to both sender and recipient identities.
 pub fn seal_stream<R: Read, W: Write>(
     recipient_pk: &HybridPublicKey,
     reader: &mut R,
@@ -290,303 +423,87 @@ pub fn seal_stream_with_chunk_size<R: Read, W: Write>(
     signer_sk: Option<&SigningPrivateKey>,
     chunk_size: usize,
 ) -> Result<u64> {
-    if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size) {
-        return Err(PqVaultError::InvalidEnvelope(format!(
-            "chunk_size {chunk_size} out of safe bounds [{MIN_CHUNK_SIZE}, {MAX_CHUNK_SIZE}]"
-        )));
-    }
-    let chunk_size_u32 = u32::try_from(chunk_size)
-        .map_err(|_| PqVaultError::InvalidEnvelope("chunk_size overflows u32".into()))?;
-
-    let (hybrid_ct, xwing_ss) = kem::encapsulate(recipient_pk)?;
+    let mut enc_eseed = Zeroizing::new([0u8; 64]);
+    fill_os_random(&mut *enc_eseed)?;
     let mut file_salt = [0u8; FILE_SALT_LEN];
     fill_os_random(&mut file_salt)?;
 
-    let payload_key = derive_stream_key(&xwing_ss, &file_salt);
-    let flags = if signer_sk.is_some() {
-        FLAG_SIGNED
-    } else {
-        FLAG_NONE
-    };
-
-    let mut header = [0u8; ENVELOPE_HEADER_LEN];
-    header[OFF_MAGIC..OFF_VERSION].copy_from_slice(&ENVELOPE_MAGIC);
-    header[OFF_VERSION] = ENVELOPE_VERSION;
-    header[OFF_FLAGS] = flags;
-    header[OFF_CHUNK_SIZE..OFF_XWING_CT].copy_from_slice(&chunk_size_u32.to_be_bytes());
-    header[OFF_XWING_CT..OFF_FILE_SALT].copy_from_slice(&hybrid_ct.to_bytes());
-    header[OFF_FILE_SALT..ENVELOPE_HEADER_LEN].copy_from_slice(&file_salt);
-
-    writer.write_all(&header)?;
-    let mut bytes_written = ENVELOPE_HEADER_LEN as u64;
-
-    let mut transcript = signer_sk.map(|_| {
-        let mut h = Sha3_256::new();
-        h.update(header);
-        h
-    });
-
-    let header_hash = compute_header_hash(&header);
-    let key = Key::<Aes256Gcm>::from(*payload_key);
-    let cipher = Aes256Gcm::new(&key);
-
-    let capacity = chunk_size
-        .checked_add(AEAD_TAG_LEN)
-        .ok_or_else(|| PqVaultError::InvalidEnvelope("chunk buffer capacity overflow".into()))?;
-    let mut work_buf = Zeroizing::new(Vec::with_capacity(capacity));
-    work_buf.resize(chunk_size, 0);
-
-    let mut cur_len = read_up_to(reader, &mut work_buf[..chunk_size])?;
-    let mut chunk_index: u64 = 0;
-
-    if cur_len == 0 {
-        // 0-byte empty input: emit exactly one valid final chunk (index 0, final = 1).
-        work_buf.clear();
-        let nonce_bytes = build_chunk_nonce(0, 1);
-        let aad = build_chunk_aad(&header_hash, 0, 1);
-        cipher
-            .encrypt_in_place(&Nonce::from(nonce_bytes), &aad, &mut *work_buf)
-            .map_err(|_| PqVaultError::EncryptionFailed)?;
-
-        let enc_len_u32 =
-            u32::try_from(work_buf.len()).map_err(|_| PqVaultError::EncryptionFailed)?;
-        let enc_len_be = enc_len_u32.to_be_bytes();
-        writer.write_all(&enc_len_be)?;
-        writer.write_all(&work_buf)?;
-        let record_len = 4u64
-            .checked_add(u64::from(enc_len_u32))
-            .ok_or(PqVaultError::EncryptionFailed)?;
-        bytes_written = bytes_written
-            .checked_add(record_len)
-            .ok_or(PqVaultError::EncryptionFailed)?;
-
-        if let Some(ref mut h) = transcript {
-            h.update(enc_len_be);
-            h.update(&*work_buf);
-        }
-    } else {
-        loop {
-            let lookahead = if cur_len == chunk_size {
-                read_one_lookahead(reader)?
-            } else {
-                None
-            };
-            let final_flag: u8 = if lookahead.is_some() { 0 } else { 1 };
-
-            work_buf.truncate(cur_len);
-            let nonce_bytes = build_chunk_nonce(chunk_index, final_flag);
-            let aad = build_chunk_aad(&header_hash, chunk_index, final_flag);
-            cipher
-                .encrypt_in_place(&Nonce::from(nonce_bytes), &aad, &mut *work_buf)
-                .map_err(|_| PqVaultError::EncryptionFailed)?;
-
-            let enc_len_u32 =
-                u32::try_from(work_buf.len()).map_err(|_| PqVaultError::EncryptionFailed)?;
-            let enc_len_be = enc_len_u32.to_be_bytes();
-            writer.write_all(&enc_len_be)?;
-            writer.write_all(&work_buf)?;
-            let record_len = 4u64
-                .checked_add(u64::from(enc_len_u32))
-                .ok_or(PqVaultError::EncryptionFailed)?;
-            bytes_written = bytes_written
-                .checked_add(record_len)
-                .ok_or(PqVaultError::EncryptionFailed)?;
-
-            if let Some(ref mut h) = transcript {
-                h.update(enc_len_be);
-                h.update(&*work_buf);
-            }
-
-            match lookahead {
-                None => break,
-                Some(first_byte) => {
-                    chunk_index = chunk_index
-                        .checked_add(1)
-                        .ok_or(PqVaultError::EncryptionFailed)?;
-                    work_buf.resize(chunk_size, 0);
-                    work_buf[0] = first_byte;
-                    let rest = read_up_to(reader, &mut work_buf[1..chunk_size])?;
-                    cur_len = 1 + rest;
-                }
-            }
-        }
-    }
-
-    if let (Some(sk), Some(hasher)) = (signer_sk, transcript) {
-        let digest = hasher.finalize();
-        let signature = sign::sign(sk, &digest)?;
-        writer.write_all(&FOOTER_MAGIC)?;
-        writer.write_all(signature.as_bytes())?;
-        let footer_u64 =
-            u64::try_from(ENVELOPE_FOOTER_LEN).map_err(|_| PqVaultError::EncryptionFailed)?;
-        bytes_written = bytes_written
-            .checked_add(footer_u64)
-            .ok_or(PqVaultError::EncryptionFailed)?;
-    }
-
-    Ok(bytes_written)
+    seal_stream_deterministic(
+        recipient_pk,
+        reader,
+        writer,
+        signer_sk,
+        chunk_size,
+        *enc_eseed,
+        file_salt,
+        None,
+    )
 }
 
-/// Constant-RAM streaming verify-before-decrypt for a `PQV3` stream.
+/// Single-pass, constant-RAM streaming verify-and-decrypt for a `PQV4` stream (`R: Read` — no `Seek`).
 ///
-/// When `expected_signer` is `Some`, Pass 1 streams all chunks through `Sha3_256`
-/// and verifies the trailing RFC 10073 composite signature *before* Pass 2 touches
-/// `recipient_sk` or writes a single plaintext byte to `writer`.
-pub fn open_stream<R: Read + Seek, W: Write>(
+/// Callers targeting persistent files or `stdout` MUST spool into a `0600` temporary file via
+/// [`open_reader_to_file`] or [`open_reader_to_stdout`] so unverified or tampered bytes are never committed.
+pub fn open_stream<R: Read, W: Write>(
     recipient_sk: &HybridPrivateKey,
     reader: &mut R,
     writer: &mut W,
     expected_signer: Option<&SigningPublicKey>,
 ) -> Result<SignatureStatus> {
-    reader.seek(SeekFrom::Start(0))?;
     let mut header_raw = [0u8; ENVELOPE_HEADER_LEN];
     reader.read_exact(&mut header_raw).map_err(|_| {
         PqVaultError::InvalidEnvelope("envelope truncated before header end".into())
     })?;
-    let header = Pqv3Header::parse(header_raw)?;
+    let header = Pqv4Header::parse(header_raw)?;
 
-    let total_len = reader.seek(SeekFrom::End(0))?;
-    let header_len_u64 = u64::try_from(ENVELOPE_HEADER_LEN)
-        .map_err(|_| PqVaultError::InvalidEnvelope("header length overflow".into()))?;
-    let tag_len_u64 = u64::try_from(AEAD_TAG_LEN)
-        .map_err(|_| PqVaultError::InvalidEnvelope("tag length overflow".into()))?;
-    let footer_len: u64 = if header.is_signed() {
-        u64::try_from(ENVELOPE_FOOTER_LEN)
-            .map_err(|_| PqVaultError::InvalidEnvelope("footer length overflow".into()))?
-    } else {
-        0
-    };
-    let min_len = header_len_u64
-        .checked_add(4)
-        .and_then(|v| v.checked_add(tag_len_u64))
-        .and_then(|v| v.checked_add(footer_len))
-        .ok_or_else(|| PqVaultError::InvalidEnvelope("minimum envelope length overflow".into()))?;
-    if total_len < min_len {
-        return Err(PqVaultError::InvalidEnvelope(format!(
-            "envelope truncated: {total_len} bytes (minimum {min_len})"
-        )));
+    if expected_signer.is_some() && !header.is_signed() {
+        return Err(PqVaultError::MissingSignature);
     }
-    let chunk_stream_end = total_len
-        .checked_sub(footer_len)
-        .ok_or_else(|| PqVaultError::InvalidEnvelope("chunk stream end underflow".into()))?;
+
+    let expanded_recipient = kem::expand_decapsulation_key(recipient_sk);
+    let recipient_fp = expanded_recipient.pk.fingerprint_bytes();
+    let xwing_ss = kem::decapsulate_expanded(&expanded_recipient, &header.hybrid_ct)?;
+    let payload_key = derive_stream_key(&xwing_ss, &header.file_salt);
+    let header_hash = compute_header_hash(&header.raw);
+
     let max_enc_chunk = header
         .chunk_size
         .checked_add(AEAD_TAG_LEN)
         .ok_or_else(|| PqVaultError::InvalidEnvelope("max chunk size overflow".into()))?;
 
-    // ------------------------------------------------------------------
-    // Pass 1: Strict composite verification over streaming transcript
-    // ------------------------------------------------------------------
-    let signature_status = match expected_signer {
-        Some(sign_pk) => {
-            if !header.is_signed() {
-                return Err(PqVaultError::MissingSignature);
-            }
-            reader.seek(SeekFrom::Start(header_len_u64))?;
-            let mut transcript = Sha3_256::new();
-            transcript.update(header.raw);
+    let cipher =
+        Aes256Gcm::new_from_slice(&*payload_key).map_err(|_| PqVaultError::AuthenticationFailed)?;
 
-            let mut chunk_buf = vec![0u8; max_enc_chunk];
-            let mut pos = header_len_u64;
-            while pos < chunk_stream_end {
-                let remaining = chunk_stream_end.checked_sub(pos).ok_or_else(|| {
-                    PqVaultError::InvalidEnvelope("chunk stream underflow".into())
-                })?;
-                if remaining < 4 {
-                    return Err(PqVaultError::InvalidEnvelope(
-                        "truncated chunk length prefix".into(),
-                    ));
-                }
-                let mut len_bytes = [0u8; 4];
-                reader.read_exact(&mut len_bytes)?;
-                let enc_len_u32 = u32::from_be_bytes(len_bytes);
-                let enc_len = usize::try_from(enc_len_u32).map_err(|_| {
-                    PqVaultError::InvalidEnvelope("chunk length overflows usize".into())
-                })?;
-                if enc_len < AEAD_TAG_LEN || enc_len > max_enc_chunk {
-                    return Err(PqVaultError::InvalidEnvelope(format!(
-                        "chunk length {enc_len} out of bounds [{AEAD_TAG_LEN}, {max_enc_chunk}]"
-                    )));
-                }
-                let next_pos = pos
-                    .checked_add(4)
-                    .and_then(|v| v.checked_add(u64::from(enc_len_u32)))
-                    .ok_or_else(|| PqVaultError::InvalidEnvelope("chunk offset overflow".into()))?;
-                if next_pos > chunk_stream_end {
-                    return Err(PqVaultError::InvalidEnvelope(
-                        "chunk extends past signed region".into(),
-                    ));
-                }
-                reader.read_exact(&mut chunk_buf[..enc_len])?;
-                transcript.update(len_bytes);
-                transcript.update(&chunk_buf[..enc_len]);
-                pos = next_pos;
-            }
-            if pos != chunk_stream_end {
-                return Err(PqVaultError::InvalidEnvelope(
-                    "chunk stream misaligned with footer".into(),
-                ));
-            }
-
-            let mut footer_magic = [0u8; 4];
-            reader.read_exact(&mut footer_magic)?;
-            if footer_magic != FOOTER_MAGIC {
-                return Err(PqVaultError::InvalidEnvelope(
-                    "missing PQVS signature trailer magic".into(),
-                ));
-            }
-            let mut sig_bytes = [0u8; COMPOSITE_SIG_LEN];
-            reader.read_exact(&mut sig_bytes)?;
-            let sig = CompositeSignature::from_bytes(&sig_bytes)?;
-
-            let digest = transcript.finalize();
-            sign::verify(sign_pk, &digest, &sig)?;
-            SignatureStatus::Verified
-        }
-        None => {
-            if header.is_signed() {
-                reader.seek(SeekFrom::Start(chunk_stream_end))?;
-                let mut footer_magic = [0u8; 4];
-                reader.read_exact(&mut footer_magic)?;
-                if footer_magic != FOOTER_MAGIC {
-                    return Err(PqVaultError::InvalidEnvelope(
-                        "missing PQVS signature trailer magic".into(),
-                    ));
-                }
-                SignatureStatus::PresentUnverified
-            } else {
-                SignatureStatus::Unsigned
-            }
-        }
-    };
-
-    // ------------------------------------------------------------------
-    // Pass 2: X-Wing decapsulation and chunk-by-chunk AEAD decryption
-    // ------------------------------------------------------------------
-    reader.seek(SeekFrom::Start(header_len_u64))?;
-    let xwing_ss = kem::decapsulate(recipient_sk, &header.hybrid_ct)?;
-    let payload_key = derive_stream_key(&xwing_ss, &header.file_salt);
-    let header_hash = compute_header_hash(&header.raw);
-
-    let key = Key::<Aes256Gcm>::from(*payload_key);
-    let cipher = Aes256Gcm::new(&key);
+    let mut transcript = expected_signer.map(|_| {
+        let mut h = Sha3_256::new();
+        h.update(header.raw);
+        h
+    });
 
     let mut work_buf = Zeroizing::new(Vec::with_capacity(max_enc_chunk));
-    let mut pos = header_len_u64;
     let mut chunk_index: u64 = 0;
-    let mut saw_final = false;
 
-    while pos < chunk_stream_end {
-        let remaining = chunk_stream_end
-            .checked_sub(pos)
-            .ok_or_else(|| PqVaultError::InvalidEnvelope("chunk stream underflow".into()))?;
-        if remaining < 4 {
-            return Err(PqVaultError::InvalidEnvelope(
-                "truncated chunk length prefix".into(),
-            ));
+    loop {
+        let mut flag_buf = [0u8; 1];
+        let flag_read = read_up_to(reader, &mut flag_buf)?;
+        if flag_read == 0 {
+            return Err(if chunk_index == 0 {
+                PqVaultError::InvalidEnvelope("envelope truncated before first chunk".into())
+            } else {
+                PqVaultError::AuthenticationFailed
+            });
         }
+        let chunk_flags = flag_buf[0];
+        if chunk_flags != CHUNK_FLAG_INTERMEDIATE && chunk_flags != CHUNK_FLAG_FINAL {
+            return Err(PqVaultError::InvalidEnvelope(format!(
+                "invalid chunk_flags byte 0x{chunk_flags:02x}"
+            )));
+        }
+
         let mut len_bytes = [0u8; 4];
-        reader.read_exact(&mut len_bytes)?;
+        reader
+            .read_exact(&mut len_bytes)
+            .map_err(|_| PqVaultError::AuthenticationFailed)?;
         let enc_len_u32 = u32::from_be_bytes(len_bytes);
         let enc_len = usize::try_from(enc_len_u32)
             .map_err(|_| PqVaultError::InvalidEnvelope("chunk length overflows usize".into()))?;
@@ -595,33 +512,27 @@ pub fn open_stream<R: Read + Seek, W: Write>(
                 "chunk length {enc_len} out of bounds [{AEAD_TAG_LEN}, {max_enc_chunk}]"
             )));
         }
-        let next_pos = pos
-            .checked_add(4)
-            .and_then(|v| v.checked_add(u64::from(enc_len_u32)))
-            .ok_or_else(|| PqVaultError::InvalidEnvelope("chunk offset overflow".into()))?;
-        if next_pos > chunk_stream_end {
-            return Err(PqVaultError::InvalidEnvelope(
-                "chunk extends past payload end".into(),
-            ));
-        }
 
         work_buf.resize(enc_len, 0);
-        reader.read_exact(&mut work_buf[..enc_len])?;
-        pos = next_pos;
+        reader
+            .read_exact(&mut work_buf[..enc_len])
+            .map_err(|_| PqVaultError::AuthenticationFailed)?;
 
-        let is_last = pos == chunk_stream_end;
-        let final_flag: u8 = if is_last { 1 } else { 0 };
-        let nonce_bytes = build_chunk_nonce(chunk_index, final_flag);
-        let aad = build_chunk_aad(&header_hash, chunk_index, final_flag);
+        if let Some(ref mut h) = transcript {
+            h.update([chunk_flags]);
+            h.update(len_bytes);
+            h.update(&work_buf[..enc_len]);
+        }
 
+        let nonce_bytes = build_chunk_nonce(chunk_index, chunk_flags);
+        let aad = build_chunk_aad(&header_hash, chunk_index, chunk_flags);
         cipher
             .decrypt_in_place(&Nonce::from(nonce_bytes), &aad, &mut *work_buf)
             .map_err(|_| PqVaultError::AuthenticationFailed)?;
 
         writer.write_all(&work_buf)?;
 
-        if is_last {
-            saw_final = true;
+        if chunk_flags == CHUNK_FLAG_FINAL {
             break;
         }
         chunk_index = chunk_index
@@ -629,87 +540,167 @@ pub fn open_stream<R: Read + Seek, W: Write>(
             .ok_or_else(|| PqVaultError::InvalidEnvelope("chunk index overflow".into()))?;
     }
 
-    if !saw_final || pos != chunk_stream_end {
-        return Err(PqVaultError::AuthenticationFailed);
-    }
+    if header.is_signed() {
+        let mut footer_magic = [0u8; 4];
+        reader.read_exact(&mut footer_magic).map_err(|_| {
+            PqVaultError::InvalidEnvelope("truncated PQVS signature trailer".into())
+        })?;
+        if footer_magic != FOOTER_MAGIC {
+            return Err(PqVaultError::InvalidEnvelope(
+                "missing PQVS signature trailer magic".into(),
+            ));
+        }
 
-    Ok(signature_status)
+        let mut sig_bytes = [0u8; COMPOSITE_SIG_LEN];
+        reader
+            .read_exact(&mut sig_bytes)
+            .map_err(|_| PqVaultError::SignatureVerificationFailed)?;
+
+        let mut trailing = [0u8; 1];
+        if read_up_to(reader, &mut trailing)? != 0 {
+            return Err(PqVaultError::InvalidEnvelope(
+                "unexpected trailing bytes after PQVS signature trailer".into(),
+            ));
+        }
+
+        match (expected_signer, transcript) {
+            (Some(sign_pk), Some(mut hasher)) => {
+                let sig = CompositeSignature::from_bytes(&sig_bytes)
+                    .map_err(|_| PqVaultError::SignatureVerificationFailed)?;
+                hasher.update(recipient_fp);
+                hasher.update(sign_pk.fingerprint_bytes());
+                let digest = hasher.finalize();
+                sign::verify(sign_pk, &digest, &sig)?;
+                Ok(SignatureStatus::Verified)
+            }
+            _ => Ok(SignatureStatus::PresentUnverified),
+        }
+    } else {
+        let mut trailing = [0u8; 1];
+        if read_up_to(reader, &mut trailing)? != 0 {
+            return Err(PqVaultError::InvalidEnvelope(
+                "unexpected trailing bytes after final PQV4 chunk".into(),
+            ));
+        }
+        Ok(SignatureStatus::Unsigned)
+    }
 }
 
-/// Stream-encrypt `in_path` into `out_path` atomically using a temporary sibling file.
+/// Stream-encrypt an arbitrary `Read` source into `out_path` atomically (synced before commit).
+pub fn seal_reader_to_file<R: Read>(
+    recipient_pk: &HybridPublicKey,
+    reader: &mut R,
+    out_path: &Path,
+    signer_sk: Option<&SigningPrivateKey>,
+    force: bool,
+) -> Result<u64> {
+    ensure_can_write(out_path, force)?;
+    let (temp_file, mut guard, temp_path) = create_temp_alongside(out_path, FileAccess::Standard)?;
+    let written = {
+        let mut writer = BufWriter::with_capacity(DEFAULT_CHUNK_SIZE, temp_file);
+        let bytes = seal_stream(recipient_pk, reader, &mut writer, signer_sk)?;
+        let file = writer
+            .into_inner()
+            .map_err(|e| PqVaultError::Io(e.into_error()))?;
+        file.sync_all()?;
+        bytes
+    };
+
+    commit_temp_file(&temp_path, out_path, &mut guard, force)?;
+    Ok(written)
+}
+
+/// Stream-encrypt `in_path` into `out_path` atomically (`sync_all()` + overwrite refusal).
 pub fn seal_file(
     recipient_pk: &HybridPublicKey,
     in_path: &Path,
     out_path: &Path,
     signer_sk: Option<&SigningPrivateKey>,
+    force: bool,
 ) -> Result<(u64, u64)> {
+    ensure_can_write(out_path, force)?;
     let in_file = File::open(in_path)?;
     let input_len = in_file.metadata()?.len();
     let mut reader = BufReader::with_capacity(DEFAULT_CHUNK_SIZE, in_file);
-
-    let (temp_file, temp_path) = create_temp_alongside(out_path)?;
-    let mut guard = TempFileGuard::new(temp_path.clone());
-    let written = {
-        let mut writer = BufWriter::with_capacity(DEFAULT_CHUNK_SIZE, temp_file);
-        let bytes = seal_stream(recipient_pk, &mut reader, &mut writer, signer_sk)?;
-        writer.flush()?;
-        bytes
-    };
-
-    fs::rename(&temp_path, out_path)?;
-    guard.disarm();
+    let written = seal_reader_to_file(recipient_pk, &mut reader, out_path, signer_sk, force)?;
     Ok((input_len, written))
 }
 
-/// Stream-encrypt an in-memory byte slice into `out_path` atomically via `PQV3`.
-pub fn seal_bytes_to_file(
-    recipient_pk: &HybridPublicKey,
-    plaintext: &[u8],
+/// Verify and stream-decrypt `reader` single-pass into a `0600` temp file, syncing and
+/// atomically committing to `out_path` ONLY after full authentication succeeds.
+pub fn open_reader_to_file<R: Read>(
+    recipient_sk: &HybridPrivateKey,
+    reader: &mut R,
     out_path: &Path,
-    signer_sk: Option<&SigningPrivateKey>,
-) -> Result<u64> {
-    let mut reader = Cursor::new(plaintext);
-    let (temp_file, temp_path) = create_temp_alongside(out_path)?;
-    let mut guard = TempFileGuard::new(temp_path.clone());
-    let written = {
+    expected_signer: Option<&SigningPublicKey>,
+    force: bool,
+) -> Result<(u64, SignatureStatus)> {
+    ensure_can_write(out_path, force)?;
+    let (temp_file, mut guard, temp_path) = create_temp_alongside(out_path, FileAccess::Secret)?;
+    let (sig_status, out_len) = {
         let mut writer = BufWriter::with_capacity(DEFAULT_CHUNK_SIZE, temp_file);
-        let bytes = seal_stream(recipient_pk, &mut reader, &mut writer, signer_sk)?;
-        writer.flush()?;
-        bytes
+        let status = open_stream(recipient_sk, reader, &mut writer, expected_signer)?;
+        let file = writer
+            .into_inner()
+            .map_err(|e| PqVaultError::Io(e.into_error()))?;
+        file.sync_all()?;
+        let len = file.metadata()?.len();
+        (status, len)
     };
 
-    fs::rename(&temp_path, out_path)?;
-    guard.disarm();
-    Ok(written)
+    commit_temp_file(&temp_path, out_path, &mut guard, force)?;
+    Ok((out_len, sig_status))
 }
 
-/// Verify and stream-decrypt `in_path` into a sibling temporary file, atomically
-/// renaming to `out_path` only on 100% success (deleting the temp file on any error).
+/// Verify and stream-decrypt `in_path` into a `0600` sibling temp file, atomically
+/// committing to `out_path` only on 100% success.
 pub fn open_file(
     recipient_sk: &HybridPrivateKey,
     in_path: &Path,
     out_path: &Path,
     expected_signer: Option<&SigningPublicKey>,
+    force: bool,
 ) -> Result<(u64, SignatureStatus)> {
+    ensure_can_write(out_path, force)?;
     let in_file = File::open(in_path)?;
     let mut reader = BufReader::with_capacity(DEFAULT_CHUNK_SIZE, in_file);
-
-    let (temp_file, temp_path) = create_temp_alongside(out_path)?;
-    let mut guard = TempFileGuard::new(temp_path.clone());
-    let sig_status = {
-        let mut writer = BufWriter::with_capacity(DEFAULT_CHUNK_SIZE, temp_file);
-        let status = open_stream(recipient_sk, &mut reader, &mut writer, expected_signer)?;
-        writer.flush()?;
-        status
-    };
-
-    let out_len = fs::metadata(&temp_path)?.len();
-    fs::rename(&temp_path, out_path)?;
-    guard.disarm();
-    Ok((out_len, sig_status))
+    open_reader_to_file(recipient_sk, &mut reader, out_path, expected_signer, force)
 }
 
-/// Convenience in-memory `PQV3` encryption for `--message` / tests.
+/// Verify and decrypt `reader` into a `0600` temp file first, emitting plaintext to `stdout_writer`
+/// ONLY after every chunk AEAD tag AND the composite signature verify cleanly.
+pub fn open_reader_to_writer_verified<R: Read, W: Write>(
+    recipient_sk: &HybridPrivateKey,
+    reader: &mut R,
+    stdout_writer: &mut W,
+    expected_signer: Option<&SigningPublicKey>,
+) -> Result<(u64, SignatureStatus)> {
+    let temp_root = std::env::temp_dir();
+    let (temp_file, _guard, _temp_path) = create_temp_in_dir(&temp_root, FileAccess::Secret)?;
+
+    let mut writer = BufWriter::with_capacity(DEFAULT_CHUNK_SIZE, temp_file);
+    let status = open_stream(recipient_sk, reader, &mut writer, expected_signer)?;
+    let mut file = writer
+        .into_inner()
+        .map_err(|e| PqVaultError::Io(e.into_error()))?;
+    file.sync_all()?;
+    let out_len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(0))?;
+
+    let mut buf = Zeroizing::new(vec![0u8; DEFAULT_CHUNK_SIZE]);
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => stdout_writer.write_all(&buf[..n])?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(PqVaultError::Io(e)),
+        }
+    }
+    stdout_writer.flush()?;
+    Ok((out_len, status))
+}
+
+/// Convenience in-memory `PQV4` encryption.
 pub fn seal_bytes(
     recipient_pk: &HybridPublicKey,
     plaintext: &[u8],
@@ -721,7 +712,7 @@ pub fn seal_bytes(
     Ok(out)
 }
 
-/// Convenience in-memory `PQV3` verification and decryption for tests.
+/// Convenience in-memory `PQV4` verification and decryption.
 pub fn open_bytes(
     recipient_sk: &HybridPrivateKey,
     raw_envelope: &[u8],
@@ -740,6 +731,7 @@ pub fn open_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn deterministic_pattern(len: usize) -> Vec<u8> {
         let mut data = vec![0u8; len];
@@ -784,21 +776,33 @@ mod tests {
         let payload = deterministic_pattern(150_000);
         let env_unsigned = seal_bytes(&bob_pk, &payload, None).expect("seal unsigned");
 
-        // Compute chunk offsets for chunk 0, chunk 1, chunk 2
+        // Chunk record layout: chunk_flags (1) || enc_len (4) || ct_and_tag (enc_len)
         let c0_start = ENVELOPE_HEADER_LEN;
-        let c0_len =
-            u32::from_be_bytes(env_unsigned[c0_start..c0_start + 4].try_into().unwrap()) as usize;
-        let c1_start = c0_start + 4 + c0_len;
-        let c1_len =
-            u32::from_be_bytes(env_unsigned[c1_start..c1_start + 4].try_into().unwrap()) as usize;
-        let c2_start = c1_start + 4 + c1_len;
-        let c2_len =
-            u32::from_be_bytes(env_unsigned[c2_start..c2_start + 4].try_into().unwrap()) as usize;
-        assert_eq!(c2_start + 4 + c2_len, env_unsigned.len());
+        let c0_len = u32::from_be_bytes(
+            env_unsigned[c0_start + 1..c0_start + 5]
+                .try_into()
+                .expect("c0 len"),
+        ) as usize;
+        let c1_start = c0_start + CHUNK_RECORD_PREFIX_LEN + c0_len;
+        let c1_len = u32::from_be_bytes(
+            env_unsigned[c1_start + 1..c1_start + 5]
+                .try_into()
+                .expect("c1 len"),
+        ) as usize;
+        let c2_start = c1_start + CHUNK_RECORD_PREFIX_LEN + c1_len;
+        let c2_len = u32::from_be_bytes(
+            env_unsigned[c2_start + 1..c2_start + 5]
+                .try_into()
+                .expect("c2 len"),
+        ) as usize;
+        assert_eq!(
+            c2_start + CHUNK_RECORD_PREFIX_LEN + c2_len,
+            env_unsigned.len()
+        );
 
-        // 1) Flip 1 bit in chunk #2 (chunk index 1)
+        // 1) Flip 1 bit in chunk #2
         let mut bad_chunk = env_unsigned.clone();
-        bad_chunk[c1_start + 4 + 123] ^= 0x01;
+        bad_chunk[c1_start + CHUNK_RECORD_PREFIX_LEN + 123] ^= 0x01;
         assert!(matches!(
             open_bytes(&bob_sk, &bad_chunk, None),
             Err(PqVaultError::AuthenticationFailed)
@@ -808,20 +812,28 @@ mod tests {
         assert_eq!(c0_len, c1_len);
         let mut swapped = env_unsigned.clone();
         let (left, right) = swapped.split_at_mut(c1_start);
-        left[c0_start..c1_start].swap_with_slice(&mut right[..4 + c1_len]);
+        left[c0_start..c1_start].swap_with_slice(&mut right[..CHUNK_RECORD_PREFIX_LEN + c1_len]);
         assert!(matches!(
             open_bytes(&bob_sk, &swapped, None),
             Err(PqVaultError::AuthenticationFailed)
         ));
 
-        // 3) Truncate the final chunk (chunk 2) so chunk 1 becomes the apparent end
+        // 3) Truncate the final chunk (chunk 2) so chunk 1 ends at EOF without a final flag
         let truncated = env_unsigned[..c2_start].to_vec();
         assert!(matches!(
             open_bytes(&bob_sk, &truncated, None),
             Err(PqVaultError::AuthenticationFailed)
         ));
 
-        // 4) Modify header (salt byte, bound via header_hash in chunk AAD)
+        // 4) Modify chunk_flags byte of chunk 1 from 0x00 to 0x01 -> AEAD rejects
+        let mut bad_flag = env_unsigned.clone();
+        bad_flag[c1_start] = CHUNK_FLAG_FINAL;
+        assert!(matches!(
+            open_bytes(&bob_sk, &bad_flag, None),
+            Err(PqVaultError::AuthenticationFailed)
+        ));
+
+        // 5) Modify header (salt byte, bound via header_hash in chunk AAD)
         let mut bad_header = env_unsigned.clone();
         bad_header[OFF_FILE_SALT] ^= 0x01;
         assert!(matches!(
@@ -829,7 +841,7 @@ mod tests {
             Err(PqVaultError::AuthenticationFailed)
         ));
 
-        // 5) Flip 1 bit in X-Wing ciphertext inside header
+        // 6) Flip 1 bit in X-Wing ciphertext inside header
         let mut bad_kem = env_unsigned.clone();
         bad_kem[OFF_XWING_CT + 10] ^= 0x80;
         assert!(matches!(
@@ -837,13 +849,13 @@ mod tests {
             Err(PqVaultError::AuthenticationFailed)
         ));
 
-        // 6) Wrong recipient key
+        // 7) Wrong recipient key
         assert!(matches!(
             open_bytes(&eve_sk, &env_unsigned, None),
             Err(PqVaultError::AuthenticationFailed)
         ));
 
-        // 7) Signed envelope: flip 1 bit in either ML-DSA-65 half OR Ed25519 half & verify no partial output
+        // 8) Signed envelope: flip 1 bit in either ML-DSA-65 half OR Ed25519 half & verify no partial output
         let env_signed = seal_bytes(&bob_pk, &payload, Some(&alice_sign_sk)).expect("seal signed");
         let sig_start = env_signed.len() - COMPOSITE_SIG_LEN;
 
@@ -868,7 +880,13 @@ mod tests {
         let out_path = dir.join("recovered.bin");
         fs::write(&bad_in_path, &bad_ed_sig).expect("write bad pqv");
 
-        let res = open_file(&bob_sk, &bad_in_path, &out_path, Some(&alice_sign_pk));
+        let res = open_file(
+            &bob_sk,
+            &bad_in_path,
+            &out_path,
+            Some(&alice_sign_pk),
+            false,
+        );
         assert!(matches!(
             res,
             Err(PqVaultError::SignatureVerificationFailed)
@@ -882,22 +900,76 @@ mod tests {
             .collect();
         assert!(leftover_entries.is_empty());
 
+        // 9) Spooled stdout helper emits ZERO bytes when trailing signature fails verification
+        let mut fake_stdout = Vec::new();
+        let stdout_res = open_reader_to_writer_verified(
+            &bob_sk,
+            &mut Cursor::new(&bad_ed_sig),
+            &mut fake_stdout,
+            Some(&alice_sign_pk),
+        );
+        assert!(matches!(
+            stdout_res,
+            Err(PqVaultError::SignatureVerificationFailed)
+        ));
+        assert!(fake_stdout.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn legacy_pqv2_envelope_fails_fast_with_unsupported_version_error() {
+    fn pqv4_signature_rejects_sender_and_recipient_identity_substitution() {
+        let (bob_pk, bob_sk) = kem::generate_keypair().expect("bob keygen");
+        let (carol_enc_pk, _carol_enc_sk) = kem::generate_keypair().expect("carol kem keygen");
+        let (alice_sign_pk, alice_sign_sk) = sign::generate_keypair().expect("alice sign keygen");
+        let (carol_sign_pk, _carol_sign_sk) = sign::generate_keypair().expect("carol sign keygen");
+
+        let payload = b"identity-bound envelope payload";
+        let env = seal_bytes(&bob_pk, payload, Some(&alice_sign_sk)).expect("seal signed");
+
+        // 1) Sender identity substitution: decrypt as Bob while expecting Carol's signing key
+        assert!(matches!(
+            open_bytes(&bob_sk, &env, Some(&carol_sign_pk)),
+            Err(PqVaultError::SignatureVerificationFailed)
+        ));
+
+        // 2) Recipient identity substitution: produce a valid signature over Bob's encrypted
+        //    envelope bytes whose transcript binds Carol's recipient fingerprint instead of Bob's.
+        let trailer_start = env.len() - ENVELOPE_FOOTER_LEN;
+        let mut forged = env.clone();
+        let mut h = Sha3_256::new();
+        h.update(&forged[..trailer_start]);
+        h.update(carol_enc_pk.fingerprint_bytes());
+        h.update(alice_sign_pk.fingerprint_bytes());
+        let digest = h.finalize();
+        let bad_recipient_sig = sign::sign(&alice_sign_sk, &digest).expect("sign with carol fp");
+        forged[trailer_start + 4..].copy_from_slice(bad_recipient_sig.as_bytes());
+
+        // Even though every AES-GCM chunk decrypts cleanly for Bob, Bob rejects because
+        // `recipient_fingerprint` in the signed transcript mismatches `bob_pk`.
+        assert!(matches!(
+            open_bytes(&bob_sk, &forged, Some(&alice_sign_pk)),
+            Err(PqVaultError::SignatureVerificationFailed)
+        ));
+    }
+
+    #[test]
+    fn legacy_pqv2_and_pqv3_envelopes_fail_fast_with_unsupported_version_error() {
         let (_bob_pk, bob_sk) = kem::generate_keypair().expect("bob keygen");
-        let mut fake_pqv2 = vec![0u8; ENVELOPE_HEADER_LEN + 64];
-        fake_pqv2[0..4].copy_from_slice(b"PQV2");
-        fake_pqv2[4] = 0x02;
-        let err = open_bytes(&bob_sk, &fake_pqv2, None)
-            .err()
-            .expect("PQV2 must be rejected");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("PQV2") && msg.contains("unsupported"),
-            "unexpected error: {msg}"
-        );
+        for (magic, version, expected_tag) in
+            [(*b"PQV2", 0x02u8, "PQV2"), (*b"PQV3", 0x03u8, "PQV3")]
+        {
+            let mut fake = vec![0u8; ENVELOPE_HEADER_LEN + 64];
+            fake[0..4].copy_from_slice(&magic);
+            fake[4] = version;
+            let err = open_bytes(&bob_sk, &fake, None)
+                .err()
+                .expect("legacy version must be rejected");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_tag) && msg.contains("unsupported"),
+                "unexpected error for {expected_tag}: {msg}"
+            );
+        }
     }
 }

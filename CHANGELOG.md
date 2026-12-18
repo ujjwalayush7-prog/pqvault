@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to `pqvault` are documented in this file.
+
+## [0.4.0] - 2026-12-18
+
+### Security & Breaking Changes
+- **Envelope format bumped to `PQV4` (`0x04`):** Replaced length-only chunk records with self-delimiting `chunk_flags (1 B: 0x00 intermediate | 0x01 final) || enc_len (u32 BE)` framing and switched `open_stream` from two-pass `Seek` to true single-pass streaming decryption + verification. Legacy `PQV2` and `PQV3` envelopes fail fast with an explicit unsupported-version error.
+- **Cryptographic sender & recipient identity binding:** Signed `PQV4` envelopes bind both `recipient_fingerprint (16 B)` and `sender_fingerprint (16 B)` into the signed `SHA3-256` transcript under `pqvault-v4-composite-stream`, defeating sender/recipient substitution attacks.
+- **Fail-closed authentication on `decrypt`:** `pqvault decrypt` now strictly requires either `--verify <SIGN_PUB>` or explicit `--no-verify` via `clap::ArgGroup`, failing before reading inputs or prompting if omitted.
+- **Removed `--message` CLI argument:** Removed inline plaintext from `encrypt` argv to prevent secret leakage in process listings; stdin payloads now use `--in -`.
+- **Minimum passphrase length (`12` characters):** Enforced on all private key creation (`keygen`) and passphrase rotation (`passwd`) paths.
+- **Blocked Unicode bidi & format spoofing in `PQS1` comments:** Trusted comments reject all Unicode `Cf`, `Zl`, and `Zp` format/bidi/separator characters (including `U+202A..=U+202E` and `U+2066..=U+2069`) in addition to NUL and disallowed `Cc` control characters.
+- **Zero TOCTOU `0600` creation & strict `Zeroizing` hygiene:** All private key files, decrypted outputs, and temp files are created with `0o600` mode at `OpenOptions` creation on Unix; wrapped PEM newline normalization inside `Zeroizing`; made raw seed fields private on key structs; eliminated the last `unreachable!()` lookahead branch in `src/envelope.rs`.
+
+### Added
+- **Overwrite safety (`--force`, exit code `4`):** `keygen`, `encrypt`, `decrypt`, `sign`, and `passwd --out` refuse to silently overwrite existing files without `--force`.
+- **Pipe support (`--in -`, `--out -`):** Added streaming stdin/stdout support on `encrypt`, `decrypt`, `sign`, and `verify`; `decrypt --out -` spools into a `0600` temp file and only writes to stdout after full AEAD + composite signature verification succeeds.
+- **Fingerprint workflow:** Added `pqvault fingerprint --key <PATH>` (for `.pub` and `.key` files) and `pqvault encrypt --recipient-fingerprint <FP>`, printing recipient fingerprints to `stderr`.
+- **Key management & passphrase sources:** Added `--passphrase-file <PATH>`, Unix `#[cfg(unix)] --passphrase-fd <FD>`, `--separate-passphrases` / `--enc-passphrase-*` / `--sign-passphrase-*` on `keygen`, and `pqvault passwd` for atomic passphrase rotation/removal with `sync_all()`.
+- **Durability (`sync_all`):** Called `file.sync_all()` before closing/renaming across all key, envelope, signature, and passphrase-rotation writers.
+- **Distinct CLI exit codes (`0..=4`):** `0` success, `1` general/I/O/usage error, `2` cryptographic verification failure, `3` key unlock/passphrase/malformed key error, `4` overwrite refused.
+- **Specifications, golden vectors & cargo-fuzz:** Added `SPEC.md`, `SECURITY.md`, `CHANGELOG.md`, `tests/golden_formats.rs`, standalone `fuzz/` `cargo-fuzz` targets (`fuzz_pqk2`, `fuzz_pqv4`, `fuzz_pqs1`), pinned `libcrux` (`=0.0.13`), set `rust-version = "1.89"`, and added `cargo-audit` in CI.
+
+## [0.3.0] - 2026-12-18
+
+### Added
+- Initial public release candidate with IETF `X-Wing` (`draft-connolly-cfrg-xwing-kem-11`) KEM verified against official IETF test vectors (`tests/xwing_kat.rs`).
+- RFC 10073 Composite Signatures (`id-MLDSA65-Ed25519-SHA512`) with 64-byte private seeds verified against Appendix E test vectors.
+- `PQK2` Argon2id + AES-256-GCM key protection, `PQV3` 64 KiB streaming encryption, `PQS1` detached file signing/verification, bounded reads, pre-KDF DoS caps, and `proptest` property tests.

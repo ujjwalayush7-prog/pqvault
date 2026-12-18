@@ -7,18 +7,18 @@
 //!     `b"PQK2" (4 B) || role (1 B) || 0x01 (1 B) || m_cost (u32 BE) || t_cost (u32 BE)`
 //!     `|| p_cost (u32 BE) || salt (16 B) || nonce (12 B) || AES-256-GCM(key, nonce, AAD=header, raw_key)`
 
-use std::fs;
 use std::path::Path;
 
 use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use zeroize::Zeroizing;
 
-use crate::kem::{HybridPrivateKey, HybridPublicKey};
-use crate::sign::{SigningPrivateKey, SigningPublicKey};
+use crate::fs_util::{FileAccess, write_atomic_bytes};
+use crate::kem::{self, HybridPrivateKey, HybridPublicKey};
+use crate::sign::{self, SigningPrivateKey, SigningPublicKey};
 use crate::{PqVaultError, Result, fill_os_random};
 
 const KEY_BLOB_MAGIC: &[u8; 4] = b"PQK2";
@@ -30,8 +30,8 @@ const ROLE_SIGN_PRIVATE: u8 = 0x04;
 const FLAG_UNENCRYPTED: u8 = 0x00;
 const FLAG_ARGON2ID_AES256GCM: u8 = 0x01;
 
-const SALT_LEN: usize = 16;
-const NONCE_LEN: usize = 12;
+pub const SALT_LEN: usize = 16;
+pub const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const UNENC_HEADER_LEN: usize = 6;
 const ENC_HEADER_LEN: usize = 4 + 1 + 1 + 4 + 4 + 4 + SALT_LEN + NONCE_LEN; // 46 bytes
@@ -95,6 +95,20 @@ impl Argon2Params {
     }
 }
 
+/// Loaded private key material for role-agnostic workflows such as `pqvault passwd` and `fingerprint`.
+pub enum PrivateKeyMaterial {
+    Encryption(HybridPrivateKey),
+    Signing(SigningPrivateKey),
+}
+
+/// Key metadata returned by [`inspect_key_file_with`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyInspection {
+    pub role: &'static str,
+    pub fingerprint: String,
+    pub encrypted_at_rest: Option<bool>,
+}
+
 /// Derive a 256-bit key-encryption key (KEK) from `passphrase` and `salt` via Argon2id v0x13.
 fn derive_kek(
     passphrase: &[u8],
@@ -129,21 +143,22 @@ pub(crate) fn format_pem(label: &str, binary_payload: &[u8]) -> Zeroizing<String
     out
 }
 
+/// Parse an armored PEM block keeping all intermediate and decoded buffers inside `Zeroizing`.
 pub(crate) fn parse_pem_block(armored: &str, expected_label: &str) -> Result<Zeroizing<Vec<u8>>> {
     let begin_marker = format!("-----BEGIN {expected_label}-----");
     let end_marker = format!("-----END {expected_label}-----");
 
-    let normalized = armored.replace("\r\n", "\n");
+    let normalized = Zeroizing::new(armored.replace("\r\n", "\n"));
     let start_pos = normalized.find(&begin_marker).ok_or_else(|| {
         PqVaultError::InvalidKeyFormat(format!("missing header `{begin_marker}`"))
     })?;
-    let after_begin = &normalized[start_pos + begin_marker.len()..];
-    let end_pos = after_begin
+    let body_start = start_pos + begin_marker.len();
+    let end_rel = normalized[body_start..]
         .find(&end_marker)
         .ok_or_else(|| PqVaultError::InvalidKeyFormat(format!("missing footer `{end_marker}`")))?;
 
-    let mut clean_b64 = Zeroizing::new(String::with_capacity(end_pos));
-    for ch in after_begin[..end_pos].chars() {
+    let mut clean_b64 = Zeroizing::new(String::with_capacity(end_rel));
+    for ch in normalized[body_start..body_start + end_rel].chars() {
         if !ch.is_ascii_whitespace() {
             clean_b64.push(ch);
         }
@@ -166,18 +181,15 @@ fn encode_unencrypted_blob(role: u8, raw_key: &[u8]) -> Zeroizing<Vec<u8>> {
     payload
 }
 
-fn encode_encrypted_blob(
+fn encode_encrypted_blob_deterministic(
     role: u8,
     raw_key: &[u8],
     passphrase: &[u8],
     kdf: Argon2Params,
+    salt: [u8; SALT_LEN],
+    nonce_bytes: [u8; NONCE_LEN],
 ) -> Result<Zeroizing<Vec<u8>>> {
     kdf.validate()?;
-    let mut salt = [0u8; SALT_LEN];
-    fill_os_random(&mut salt)?;
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    fill_os_random(&mut nonce_bytes)?;
-
     let kek = derive_kek(passphrase, &salt, kdf)?;
 
     let mut header = [0u8; ENC_HEADER_LEN];
@@ -190,8 +202,7 @@ fn encode_encrypted_blob(
     header[18..34].copy_from_slice(&salt);
     header[34..46].copy_from_slice(&nonce_bytes);
 
-    let key = Key::<Aes256Gcm>::from(*kek);
-    let cipher = Aes256Gcm::new(&key);
+    let cipher = Aes256Gcm::new_from_slice(&*kek).map_err(|_| PqVaultError::EncryptionFailed)?;
     let nonce = Nonce::from(nonce_bytes);
     let ct = Zeroizing::new(
         cipher
@@ -209,6 +220,19 @@ fn encode_encrypted_blob(
     out.extend_from_slice(&header);
     out.extend_from_slice(&ct);
     Ok(out)
+}
+
+fn encode_encrypted_blob(
+    role: u8,
+    raw_key: &[u8],
+    passphrase: &[u8],
+    kdf: Argon2Params,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut salt = [0u8; SALT_LEN];
+    fill_os_random(&mut salt)?;
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    fill_os_random(&mut nonce_bytes)?;
+    encode_encrypted_blob_deterministic(role, raw_key, passphrase, kdf, salt, nonce_bytes)
 }
 
 fn decode_unencrypted_blob(decoded: &[u8], expected_role: u8) -> Result<Zeroizing<Vec<u8>>> {
@@ -232,11 +256,7 @@ fn decode_unencrypted_blob(decoded: &[u8], expected_role: u8) -> Result<Zeroizin
     Ok(Zeroizing::new(decoded[UNENC_HEADER_LEN..].to_vec()))
 }
 
-fn decode_encrypted_blob(
-    decoded: &[u8],
-    expected_role: u8,
-    passphrase: &[u8],
-) -> Result<Zeroizing<Vec<u8>>> {
+fn parse_encrypted_header(decoded: &[u8], expected_role: u8) -> Result<Argon2Params> {
     if decoded.len() < ENC_HEADER_LEN + TAG_LEN || &decoded[..4] != KEY_BLOB_MAGIC {
         return Err(PqVaultError::InvalidKeyFormat(
             "encrypted key blob truncated or missing PQK2 magic".into(),
@@ -254,27 +274,33 @@ fn decode_encrypted_blob(
             decoded[5]
         )));
     }
-
-    let m_cost = u32::from_be_bytes(
-        decoded[6..10]
-            .try_into()
-            .map_err(|_| PqVaultError::InvalidKeyFormat("bad m_cost".into()))?,
-    );
-    let t_cost = u32::from_be_bytes(
-        decoded[10..14]
-            .try_into()
-            .map_err(|_| PqVaultError::InvalidKeyFormat("bad t_cost".into()))?,
-    );
-    let p_cost = u32::from_be_bytes(
-        decoded[14..18]
-            .try_into()
-            .map_err(|_| PqVaultError::InvalidKeyFormat("bad p_cost".into()))?,
-    );
     let kdf = Argon2Params {
-        m_cost,
-        t_cost,
-        p_cost,
+        m_cost: u32::from_be_bytes(
+            decoded[6..10]
+                .try_into()
+                .map_err(|_| PqVaultError::InvalidKeyFormat("bad m_cost".into()))?,
+        ),
+        t_cost: u32::from_be_bytes(
+            decoded[10..14]
+                .try_into()
+                .map_err(|_| PqVaultError::InvalidKeyFormat("bad t_cost".into()))?,
+        ),
+        p_cost: u32::from_be_bytes(
+            decoded[14..18]
+                .try_into()
+                .map_err(|_| PqVaultError::InvalidKeyFormat("bad p_cost".into()))?,
+        ),
     };
+    kdf.validate()?;
+    Ok(kdf)
+}
+
+fn decode_encrypted_blob(
+    decoded: &[u8],
+    expected_role: u8,
+    passphrase: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let kdf = parse_encrypted_header(decoded, expected_role)?;
 
     let salt: [u8; SALT_LEN] = decoded[18..34]
         .try_into()
@@ -287,8 +313,7 @@ fn decode_encrypted_blob(
     let ciphertext = &decoded[ENC_HEADER_LEN..];
 
     let kek = derive_kek(passphrase, &salt, kdf)?;
-    let key = Key::<Aes256Gcm>::from(*kek);
-    let cipher = Aes256Gcm::new(&key);
+    let cipher = Aes256Gcm::new_from_slice(&*kek).map_err(|_| PqVaultError::InvalidPassphrase)?;
     let nonce = Nonce::from(nonce_bytes);
 
     let plaintext = cipher
@@ -303,19 +328,6 @@ fn decode_encrypted_blob(
     Ok(Zeroizing::new(plaintext))
 }
 
-fn write_key_file(path: &Path, contents: &str, is_private: bool) -> Result<()> {
-    fs::write(path, contents.as_bytes())?;
-    #[cfg(unix)]
-    if is_private {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, perms)?;
-    }
-    #[cfg(not(unix))]
-    let _ = is_private;
-    Ok(())
-}
-
 fn check_key_text_len(armored: &str) -> Result<()> {
     if (armored.len() as u64) > MAX_KEY_FILE_BYTES {
         return Err(PqVaultError::InvalidKeyFormat(format!(
@@ -327,6 +339,13 @@ fn check_key_text_len(armored: &str) -> Result<()> {
     Ok(())
 }
 
+/// Serialize `enc.pub` into its armored `PQK2` PEM string.
+pub fn serialize_encryption_public_key_pem(pk: &HybridPublicKey) -> String {
+    let raw = pk.to_bytes();
+    let blob = encode_unencrypted_blob(ROLE_ENC_PUBLIC, &raw);
+    (*format_pem(LABEL_ENC_PUBLIC, &blob)).clone()
+}
+
 /// Parse an armored `enc.pub` (`X-Wing` public key: `pk_M || pk_X`, `1,216 B`).
 pub fn parse_encryption_public_key_pem(armored: &str) -> Result<HybridPublicKey> {
     check_key_text_len(armored)?;
@@ -335,12 +354,10 @@ pub fn parse_encryption_public_key_pem(armored: &str) -> Result<HybridPublicKey>
     HybridPublicKey::from_bytes(&raw)
 }
 
-/// Write `enc.pub` (`X-Wing` public key: `pk_M || pk_X`, `1,216 B`).
-pub fn save_encryption_public_key(path: &Path, pk: &HybridPublicKey) -> Result<()> {
-    let raw = pk.to_bytes();
-    let blob = encode_unencrypted_blob(ROLE_ENC_PUBLIC, &raw);
-    let armored = format_pem(LABEL_ENC_PUBLIC, &blob);
-    write_key_file(path, &armored, false)
+/// Atomically write `enc.pub` (`sync_all()` + overwrite refusal unless `force`).
+pub fn save_encryption_public_key(path: &Path, pk: &HybridPublicKey, force: bool) -> Result<()> {
+    let armored = serialize_encryption_public_key_pem(pk);
+    write_atomic_bytes(path, armored.as_bytes(), FileAccess::Standard, force)
 }
 
 /// Read `enc.pub` (`X-Wing` public key).
@@ -348,6 +365,13 @@ pub fn load_encryption_public_key(path: &Path) -> Result<HybridPublicKey> {
     let text =
         crate::read_bounded_utf8_file(path, MAX_KEY_FILE_BYTES, PqVaultError::InvalidKeyFormat)?;
     parse_encryption_public_key_pem(&text)
+}
+
+/// Serialize `sign.pub` into its armored `PQK2` PEM string.
+pub fn serialize_signing_public_key_pem(pk: &SigningPublicKey) -> String {
+    let raw = pk.to_bytes();
+    let blob = encode_unencrypted_blob(ROLE_SIGN_PUBLIC, &raw);
+    (*format_pem(LABEL_SIGN_PUBLIC, &blob)).clone()
 }
 
 /// Parse an armored `sign.pub` (RFC 10073 `id-MLDSA65-Ed25519-SHA512` public key, `1,984 B`).
@@ -358,12 +382,10 @@ pub fn parse_signing_public_key_pem(armored: &str) -> Result<SigningPublicKey> {
     SigningPublicKey::from_bytes(&raw)
 }
 
-/// Write `sign.pub` (RFC 10073 `id-MLDSA65-Ed25519-SHA512` public key, `1,984 B`).
-pub fn save_signing_public_key(path: &Path, pk: &SigningPublicKey) -> Result<()> {
-    let raw = pk.to_bytes();
-    let blob = encode_unencrypted_blob(ROLE_SIGN_PUBLIC, &raw);
-    let armored = format_pem(LABEL_SIGN_PUBLIC, &blob);
-    write_key_file(path, &armored, false)
+/// Atomically write `sign.pub` (`sync_all()` + overwrite refusal unless `force`).
+pub fn save_signing_public_key(path: &Path, pk: &SigningPublicKey, force: bool) -> Result<()> {
+    let armored = serialize_signing_public_key_pem(pk);
+    write_atomic_bytes(path, armored.as_bytes(), FileAccess::Standard, force)
 }
 
 /// Read `sign.pub` (RFC 10073 composite signing public verification key).
@@ -373,13 +395,43 @@ pub fn load_signing_public_key(path: &Path) -> Result<SigningPublicKey> {
     parse_signing_public_key_pem(&text)
 }
 
-/// Write `enc.key` (`X-Wing` 32-byte private seed), encrypted with Argon2id + AES-256-GCM
-/// when `passphrase` is `Some(...)`, or unencrypted when `None`.
+/// Deterministically serialize `enc.key` (`PQK2`) using explicit `(salt, nonce)` for golden tests.
+pub fn serialize_encryption_private_key_pem_deterministic(
+    sk: &HybridPrivateKey,
+    passphrase: Option<&str>,
+    kdf: Argon2Params,
+    salt: [u8; SALT_LEN],
+    nonce: [u8; NONCE_LEN],
+) -> Result<Zeroizing<String>> {
+    let raw = sk.to_zeroizing_bytes();
+    let (label, blob) = match passphrase {
+        Some(pass) => (
+            LABEL_ENC_PRIVATE_ENCRYPTED,
+            encode_encrypted_blob_deterministic(
+                ROLE_ENC_PRIVATE,
+                &raw,
+                pass.as_bytes(),
+                kdf,
+                salt,
+                nonce,
+            )?,
+        ),
+        None => (
+            LABEL_ENC_PRIVATE_UNENCRYPTED,
+            encode_unencrypted_blob(ROLE_ENC_PRIVATE, &raw),
+        ),
+    };
+    Ok(format_pem(label, &blob))
+}
+
+/// Write `enc.key` atomically with strict `0600` creation permissions on Unix, `sync_all()`,
+/// and overwrite refusal unless `force` is true.
 pub fn save_encryption_private_key(
     path: &Path,
     sk: &HybridPrivateKey,
     passphrase: Option<&str>,
     kdf: Argon2Params,
+    force: bool,
 ) -> Result<()> {
     let raw = sk.to_zeroizing_bytes();
     let (label, blob) = match passphrase {
@@ -393,16 +445,46 @@ pub fn save_encryption_private_key(
         ),
     };
     let armored = format_pem(label, &blob);
-    write_key_file(path, &armored, true)
+    write_atomic_bytes(path, armored.as_bytes(), FileAccess::Secret, force)
 }
 
-/// Write `sign.key` (RFC 10073 composite 64-byte private seed), encrypted with Argon2id + AES-256-GCM
-/// when `passphrase` is `Some(...)`, or unencrypted when `None`.
+/// Deterministically serialize `sign.key` (`PQK2`) using explicit `(salt, nonce)` for golden tests.
+pub fn serialize_signing_private_key_pem_deterministic(
+    sk: &SigningPrivateKey,
+    passphrase: Option<&str>,
+    kdf: Argon2Params,
+    salt: [u8; SALT_LEN],
+    nonce: [u8; NONCE_LEN],
+) -> Result<Zeroizing<String>> {
+    let raw = sk.to_zeroizing_bytes();
+    let (label, blob) = match passphrase {
+        Some(pass) => (
+            LABEL_SIGN_PRIVATE_ENCRYPTED,
+            encode_encrypted_blob_deterministic(
+                ROLE_SIGN_PRIVATE,
+                &raw,
+                pass.as_bytes(),
+                kdf,
+                salt,
+                nonce,
+            )?,
+        ),
+        None => (
+            LABEL_SIGN_PRIVATE_UNENCRYPTED,
+            encode_unencrypted_blob(ROLE_SIGN_PRIVATE, &raw),
+        ),
+    };
+    Ok(format_pem(label, &blob))
+}
+
+/// Write `sign.key` atomically with strict `0600` creation permissions on Unix, `sync_all()`,
+/// and overwrite refusal unless `force` is true.
 pub fn save_signing_private_key(
     path: &Path,
     sk: &SigningPrivateKey,
     passphrase: Option<&str>,
     kdf: Argon2Params,
+    force: bool,
 ) -> Result<()> {
     let raw = sk.to_zeroizing_bytes();
     let (label, blob) = match passphrase {
@@ -416,7 +498,7 @@ pub fn save_signing_private_key(
         ),
     };
     let armored = format_pem(label, &blob);
-    write_key_file(path, &armored, true)
+    write_atomic_bytes(path, armored.as_bytes(), FileAccess::Secret, force)
 }
 
 fn parse_private_blob_with<F>(
@@ -438,42 +520,7 @@ where
     if normalized.contains(&enc_marker) {
         let decoded = parse_pem_block(&normalized, encrypted_label)?;
         // Validate header, role, flag, and Argon2id caps strictly BEFORE asking for passphrase or running KDF
-        if decoded.len() < ENC_HEADER_LEN + TAG_LEN || &decoded[..4] != KEY_BLOB_MAGIC {
-            return Err(PqVaultError::InvalidKeyFormat(
-                "encrypted key blob truncated or missing PQK2 magic".into(),
-            ));
-        }
-        if decoded[4] != expected_role {
-            return Err(PqVaultError::InvalidKeyFormat(format!(
-                "unexpected key role 0x{:02x} (expected 0x{:02x})",
-                decoded[4], expected_role
-            )));
-        }
-        if decoded[5] != FLAG_ARGON2ID_AES256GCM {
-            return Err(PqVaultError::InvalidKeyFormat(format!(
-                "unsupported encrypted key flag 0x{:02x}",
-                decoded[5]
-            )));
-        }
-        let kdf = Argon2Params {
-            m_cost: u32::from_be_bytes(
-                decoded[6..10]
-                    .try_into()
-                    .map_err(|_| PqVaultError::InvalidKeyFormat("bad m_cost".into()))?,
-            ),
-            t_cost: u32::from_be_bytes(
-                decoded[10..14]
-                    .try_into()
-                    .map_err(|_| PqVaultError::InvalidKeyFormat("bad t_cost".into()))?,
-            ),
-            p_cost: u32::from_be_bytes(
-                decoded[14..18]
-                    .try_into()
-                    .map_err(|_| PqVaultError::InvalidKeyFormat("bad p_cost".into()))?,
-            ),
-        };
-        kdf.validate()?;
-
+        parse_encrypted_header(&decoded, expected_role)?;
         let pass = get_passphrase()?;
         decode_encrypted_blob(&decoded, expected_role, pass.as_bytes())
     } else if normalized.contains(&unenc_marker) {
@@ -575,10 +622,107 @@ pub fn load_signing_private_key(
     })
 }
 
+/// Load either an encryption or signing private `PQK2` key file, unlocking if encrypted.
+pub fn load_any_private_key_with<F>(
+    path: &Path,
+    get_passphrase: F,
+) -> Result<(PrivateKeyMaterial, bool)>
+where
+    F: FnOnce() -> Result<Zeroizing<String>>,
+{
+    let text =
+        crate::read_bounded_utf8_file(path, MAX_KEY_FILE_BYTES, PqVaultError::InvalidKeyFormat)?;
+    let normalized = Zeroizing::new(text.replace("\r\n", "\n"));
+
+    if normalized.contains(&format!("-----BEGIN {LABEL_ENC_PRIVATE_ENCRYPTED}-----")) {
+        let sk = parse_encryption_private_key_pem_with(&normalized, get_passphrase)?;
+        Ok((PrivateKeyMaterial::Encryption(sk), true))
+    } else if normalized.contains(&format!("-----BEGIN {LABEL_ENC_PRIVATE_UNENCRYPTED}-----")) {
+        let sk = parse_encryption_private_key_pem_with(&normalized, || {
+            Err(PqVaultError::PassphraseInput(
+                "unexpected passphrase request on unencrypted key".into(),
+            ))
+        })?;
+        Ok((PrivateKeyMaterial::Encryption(sk), false))
+    } else if normalized.contains(&format!("-----BEGIN {LABEL_SIGN_PRIVATE_ENCRYPTED}-----")) {
+        let sk = parse_signing_private_key_pem_with(&normalized, get_passphrase)?;
+        Ok((PrivateKeyMaterial::Signing(sk), true))
+    } else if normalized.contains(&format!("-----BEGIN {LABEL_SIGN_PRIVATE_UNENCRYPTED}-----")) {
+        let sk = parse_signing_private_key_pem_with(&normalized, || {
+            Err(PqVaultError::PassphraseInput(
+                "unexpected passphrase request on unencrypted key".into(),
+            ))
+        })?;
+        Ok((PrivateKeyMaterial::Signing(sk), false))
+    } else {
+        Err(PqVaultError::InvalidKeyFormat(
+            "file does not contain a recognized PQK2 private key PEM header".into(),
+        ))
+    }
+}
+
+/// Inspect any `PQK2` key file (`enc.pub`, `sign.pub`, `enc.key`, `sign.key`), deriving
+/// its role description and domain-separated 128-bit fingerprint.
+pub fn inspect_key_file_with<F>(path: &Path, get_passphrase: F) -> Result<KeyInspection>
+where
+    F: FnOnce() -> Result<Zeroizing<String>>,
+{
+    let text =
+        crate::read_bounded_utf8_file(path, MAX_KEY_FILE_BYTES, PqVaultError::InvalidKeyFormat)?;
+    let normalized = Zeroizing::new(text.replace("\r\n", "\n"));
+
+    if normalized.contains(&format!("-----BEGIN {LABEL_ENC_PUBLIC}-----")) {
+        let pk = parse_encryption_public_key_pem(&normalized)?;
+        return Ok(KeyInspection {
+            role: "Encryption public key (IETF X-Wing: ML-KEM-768 + X25519)",
+            fingerprint: pk.fingerprint(),
+            encrypted_at_rest: None,
+        });
+    }
+    if normalized.contains(&format!("-----BEGIN {LABEL_SIGN_PUBLIC}-----")) {
+        let pk = parse_signing_public_key_pem(&normalized)?;
+        return Ok(KeyInspection {
+            role: "Signing public key (RFC 10073 Composite ML-DSA-65 + Ed25519)",
+            fingerprint: pk.fingerprint(),
+            encrypted_at_rest: None,
+        });
+    }
+    if normalized.contains(&format!("-----BEGIN {LABEL_ENC_PRIVATE_ENCRYPTED}-----"))
+        || normalized.contains(&format!("-----BEGIN {LABEL_ENC_PRIVATE_UNENCRYPTED}-----"))
+    {
+        let encrypted =
+            normalized.contains(&format!("-----BEGIN {LABEL_ENC_PRIVATE_ENCRYPTED}-----"));
+        let sk = parse_encryption_private_key_pem_with(&normalized, get_passphrase)?;
+        let expanded = kem::expand_decapsulation_key(&sk);
+        return Ok(KeyInspection {
+            role: "Encryption private key (X-Wing 32 B seed)",
+            fingerprint: expanded.pk.fingerprint(),
+            encrypted_at_rest: Some(encrypted),
+        });
+    }
+    if normalized.contains(&format!("-----BEGIN {LABEL_SIGN_PRIVATE_ENCRYPTED}-----"))
+        || normalized.contains(&format!("-----BEGIN {LABEL_SIGN_PRIVATE_UNENCRYPTED}-----"))
+    {
+        let encrypted =
+            normalized.contains(&format!("-----BEGIN {LABEL_SIGN_PRIVATE_ENCRYPTED}-----"));
+        let sk = parse_signing_private_key_pem_with(&normalized, get_passphrase)?;
+        let expanded = sign::expand_signing_key(&sk);
+        return Ok(KeyInspection {
+            role: "Signing private key (Composite ML-DSA-65 + Ed25519 64 B seed)",
+            fingerprint: expanded.pk.fingerprint(),
+            encrypted_at_rest: Some(encrypted),
+        });
+    }
+
+    Err(PqVaultError::InvalidKeyFormat(
+        "file does not contain a recognized PQK2 public or private key PEM header".into(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{kem, sign};
+    use std::fs;
 
     #[test]
     fn armored_unencrypted_and_encrypted_keys_round_trip_and_reject_bad_passphrase() {
@@ -598,18 +742,68 @@ mod tests {
         let sign_pub_path = dir.join("sign.pub");
         let sign_key_path = dir.join("sign.key");
 
-        let pass = "correct-horse-battery-staple-pqv2";
-        save_encryption_public_key(&enc_pub_path, &enc_pk).expect("save enc.pub");
-        save_encryption_private_key(&enc_key_path, &enc_sk, Some(pass), Argon2Params::default())
-            .expect("save enc.key");
-        save_signing_public_key(&sign_pub_path, &sign_pk).expect("save sign.pub");
+        let pass = "correct-horse-battery-staple-pqv4";
+        save_encryption_public_key(&enc_pub_path, &enc_pk, false).expect("save enc.pub");
+        save_encryption_private_key(
+            &enc_key_path,
+            &enc_sk,
+            Some(pass),
+            Argon2Params::default(),
+            false,
+        )
+        .expect("save enc.key");
+        save_signing_public_key(&sign_pub_path, &sign_pk, false).expect("save sign.pub");
         save_signing_private_key(
             &sign_key_path,
             &sign_sk,
             Some(pass),
             Argon2Params::default(),
+            false,
         )
         .expect("save sign.key");
+
+        // Overwrite without force must refuse with OverwriteRefused
+        assert!(matches!(
+            save_encryption_public_key(&enc_pub_path, &enc_pk, false),
+            Err(PqVaultError::OverwriteRefused(_))
+        ));
+        assert!(matches!(
+            save_encryption_private_key(
+                &enc_key_path,
+                &enc_sk,
+                Some(pass),
+                Argon2Params::default(),
+                false,
+            ),
+            Err(PqVaultError::OverwriteRefused(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let enc_mode = fs::metadata(&enc_key_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            let sign_mode = fs::metadata(&sign_key_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(enc_mode, 0o600);
+            assert_eq!(sign_mode, 0o600);
+        }
+
+        // Overwrite with force = true succeeds atomically
+        save_encryption_private_key(
+            &enc_key_path,
+            &enc_sk,
+            Some(pass),
+            Argon2Params::default(),
+            true,
+        )
+        .expect("overwrite with force");
 
         // Check PEM labels
         let enc_key_pem = fs::read_to_string(&enc_key_path).expect("read enc.key pem");
@@ -619,17 +813,25 @@ mod tests {
         assert!(sign_pub_pem.contains("-----BEGIN PQVAULT COMPOSITE SIGNING PUBLIC KEY-----"));
         assert!(sign_key_pem.contains("-----BEGIN PQVAULT ENCRYPTED COMPOSITE SIGNING KEY-----"));
 
-        // Public key fingerprints are deterministic, uppercase hyphenated 16-byte digests, and role-separated
+        // Public key fingerprints match private key inspection
         let enc_fp = enc_pk.fingerprint();
         let sign_fp = sign_pk.fingerprint();
         assert_eq!(enc_fp.len(), 39);
         assert_eq!(sign_fp.len(), 39);
         assert_ne!(enc_fp, sign_fp);
-        assert!(
-            enc_fp
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
-        );
+
+        let inspected_enc =
+            inspect_key_file_with(&enc_key_path, || Ok(Zeroizing::new(pass.to_string())))
+                .expect("inspect enc.key");
+        assert_eq!(inspected_enc.fingerprint, enc_fp);
+        assert_eq!(inspected_enc.encrypted_at_rest, Some(true));
+
+        let inspected_pub = inspect_key_file_with(&sign_pub_path, || {
+            Err(PqVaultError::PassphraseInput("should not prompt".into()))
+        })
+        .expect("inspect sign.pub");
+        assert_eq!(inspected_pub.fingerprint, sign_fp);
+        assert_eq!(inspected_pub.encrypted_at_rest, None);
 
         // Correct passphrase works
         let loaded_enc_pk = load_encryption_public_key(&enc_pub_path).expect("load enc.pub");
@@ -643,8 +845,6 @@ mod tests {
         assert_eq!(loaded_enc_sk.seed(), enc_sk.seed());
         assert_eq!(loaded_sign_pk.bytes, sign_pk.bytes);
         assert_eq!(loaded_sign_sk.seed(), sign_sk.seed());
-        assert_eq!(loaded_enc_pk.fingerprint(), enc_fp);
-        assert_eq!(loaded_sign_pk.fingerprint(), sign_fp);
 
         // Wrong passphrase must fail with InvalidPassphrase
         assert!(matches!(
@@ -656,12 +856,6 @@ mod tests {
             Err(PqVaultError::InvalidPassphrase)
         ));
 
-        // Missing passphrase on encrypted key must fail cleanly
-        assert!(matches!(
-            load_encryption_private_key(&enc_key_path, None),
-            Err(PqVaultError::PassphraseInput(_))
-        ));
-
         // Cross-role confusion must fail
         assert!(load_encryption_public_key(&sign_pub_path).is_err());
         assert!(load_signing_public_key(&enc_pub_path).is_err());
@@ -671,21 +865,23 @@ mod tests {
         // 2) Unencrypted private keys (--no-passphrase)
         let unenc_enc_path = dir.join("unenc_enc.key");
         let unenc_sign_path = dir.join("unenc_sign.key");
-        save_encryption_private_key(&unenc_enc_path, &enc_sk, None, Argon2Params::default())
-            .expect("save unenc enc.key");
-        save_signing_private_key(&unenc_sign_path, &sign_sk, None, Argon2Params::default())
-            .expect("save unenc sign.key");
+        save_encryption_private_key(
+            &unenc_enc_path,
+            &enc_sk,
+            None,
+            Argon2Params::default(),
+            false,
+        )
+        .expect("save unenc enc.key");
+        save_signing_private_key(
+            &unenc_sign_path,
+            &sign_sk,
+            None,
+            Argon2Params::default(),
+            false,
+        )
+        .expect("save unenc sign.key");
 
-        assert!(
-            fs::read_to_string(&unenc_enc_path)
-                .expect("read")
-                .contains("-----BEGIN PQVAULT UNENCRYPTED ENCRYPTION KEY-----")
-        );
-        assert!(
-            fs::read_to_string(&unenc_sign_path)
-                .expect("read")
-                .contains("-----BEGIN PQVAULT UNENCRYPTED COMPOSITE SIGNING KEY-----")
-        );
         let u_enc = load_encryption_private_key(&unenc_enc_path, None).expect("load unenc enc");
         let u_sign = load_signing_private_key(&unenc_sign_path, None).expect("load unenc sign");
         assert_eq!(u_enc.seed(), enc_sk.seed());

@@ -50,14 +50,14 @@ pub struct HybridPublicKey {
 /// X-Wing private key stored compactly as a 32-byte random seed, zeroized on drop.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct HybridPrivateKey {
-    pub seed: [u8; XWING_SEED_LEN],
+    seed: [u8; XWING_SEED_LEN],
 }
 
 /// Expanded X-Wing decapsulation key material derived deterministically from the
 /// 32-byte seed. All secret components implement `Drop` zeroization.
 pub struct ExpandedDecapsulationKey {
-    pub mlkem_sk: MlKem768PrivateKey,
-    pub x25519_sk: X25519StaticSecret,
+    pub(crate) mlkem_sk: MlKem768PrivateKey,
+    pub(crate) x25519_sk: X25519StaticSecret,
     pub pk: HybridPublicKey,
 }
 
@@ -120,8 +120,9 @@ impl HybridPrivateKey {
         Self { seed }
     }
 
-    /// Borrow the 32-byte private seed.
-    pub fn seed(&self) -> &[u8; XWING_SEED_LEN] {
+    /// Borrow the 32-byte private seed inside crate boundaries.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn seed(&self) -> &[u8; XWING_SEED_LEN] {
         &self.seed
     }
 
@@ -269,13 +270,11 @@ pub fn encapsulate(
     encapsulate_with_seed(recipient_pk, *eseed)
 }
 
-/// Decapsulate an X-Wing `HybridCiphertext` using the 32-byte private seed `recipient_sk`.
-pub fn decapsulate(
-    recipient_sk: &HybridPrivateKey,
+/// Decapsulate an X-Wing `HybridCiphertext` using an already-expanded keypair.
+pub fn decapsulate_expanded(
+    expanded: &ExpandedDecapsulationKey,
     ct: &HybridCiphertext,
 ) -> Result<Zeroizing<[u8; HYBRID_SHARED_SECRET_LEN]>> {
-    let expanded = expand_decapsulation_key(recipient_sk);
-
     let eph_pk = X25519PublicKey::from(ct.x25519_ephemeral_pk);
     let x_shared = expanded.x25519_sk.diffie_hellman(&eph_pk);
     if !x_shared.was_contributory() {
@@ -291,6 +290,15 @@ pub fn decapsulate(
         &ct.x25519_ephemeral_pk,
         &expanded.pk.x25519,
     ))
+}
+
+/// Decapsulate an X-Wing `HybridCiphertext` using the 32-byte private seed `recipient_sk`.
+pub fn decapsulate(
+    recipient_sk: &HybridPrivateKey,
+    ct: &HybridCiphertext,
+) -> Result<Zeroizing<[u8; HYBRID_SHARED_SECRET_LEN]>> {
+    let expanded = expand_decapsulation_key(recipient_sk);
+    decapsulate_expanded(&expanded, ct)
 }
 
 /// Exact IETF X-Wing SHA3-256 combiner (`draft-connolly-cfrg-xwing-kem-11`):
