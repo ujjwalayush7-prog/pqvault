@@ -2,6 +2,26 @@
 
 All notable changes to `pqvault` are documented in this file.
 
+## [0.4.2] - 2026-12-19
+
+### Security & Hardening
+- **FUSE / network-safe parent directory `fsync`:** `#[cfg(unix)] sync_parent_dir` treats `EINVAL`, `ENOTSUP`/`EOPNOTSUPP` (`ErrorKind::Unsupported`), `EROFS`, and `EBADF` as best-effort (`Ok(())`) while propagating genuine I/O errors (such as `EIO`), matching `git`'s durability behavior.
+- **Truly transactional `keygen` & `keygen --force`:** `save_keypair_bundle` serializes, writes, and `sync_all()`s all four temp files (`0o600` on private keys) before committing any final path, so a prepare failure leaves existing files untouched even under `--force`.
+- **Unix core-dump suppression (`RLIMIT_CORE = 0`):** Best-effort `rlimit::setrlimit(Resource::CORE, 0, 0)` at startup on Unix (`#[cfg(unix)]`, zero `unsafe`). Documented why `mlock` is intentionally omitted for container compatibility.
+- **Crate-wide `#![forbid(unsafe_code)]`:** Enforced explicitly in both `src/lib.rs` and `src/main.rs`.
+- **Accurate atomic decryption API naming:** Renamed `open_file_verified`, `open_reader_to_file_verified`, and `open_reader_to_writer_verified` to `open_file_atomic`, `open_reader_to_file_atomic`, and `open_reader_to_writer_atomic`, clarifying that atomic commit/spooling is always gated on AEAD authentication (and optional composite signature verification when `expected_signer` is `Some`).
+
+### Added
+- **`pqvault inspect <FILE|->`:** Header-only `PQV4` inspection without requiring any private key or buffering the payload into RAM.
+- **`--verify-fingerprint <FP>` sender pinning:** Added on `decrypt` (requires `--verify`) and `verify` (case-insensitive, ignoring hyphens/spaces); fails immediately with exit code `2` on mismatch and prints the verified signer fingerprint to `stderr` on success.
+- **`--chunk-size <SIZE>` on `pqvault encrypt`:** Exposes `[4 KiB, 1 MiB]` chunk sizing (default `64KiB`) with case-insensitive `k`/`KiB`, `m`/`MiB`, and raw-byte parsing.
+- **Differential crypto tests (`tests/differential_crypto.rs`):** Cross-checks `libcrux` ML-KEM-768 and ML-DSA-65 against RustCrypto `ml-kem` (`0.3.8`) and `ml-dsa` (`0.1.3`) strictly in `[dev-dependencies]` in both directions across randomized trials, including 1-bit tamper rejection.
+- **`cargo-deny` & scheduled `cargo-fuzz` CI:** Added `deny.toml`, a `cargo-deny` job in `.github/workflows/ci.yml`, and weekly scheduled `libFuzzer` runs (`.github/workflows/fuzz.yml`, 30 s per target on nightly `ubuntu-latest`).
+
+### Changed & Docs
+- Clarified in `README.md` that `pqvault bench` reports **in-memory** throughput while real-world disk I/O with signed `PQV4` is lower (~2× slower than unsigned AES-GCM due to full-transcript `SHA3-256` hashing, noted as planned `PQV5` work alongside multi-recipient envelopes).
+- Zero wire-format changes (`PQK2`, `PQV4`, and `PQS1` byte layouts and `tests/golden_formats.rs` remain unchanged).
+
 ## [0.4.1] - 2026-12-18
 
 ### Security & Hardening

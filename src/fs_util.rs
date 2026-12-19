@@ -110,15 +110,35 @@ pub(crate) fn create_temp_alongside(
     create_temp_in_dir(parent, access)
 }
 
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn is_best_effort_dir_sync_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::InvalidInput
+            | io::ErrorKind::Unsupported
+            | io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(9) {
+        // EBADF on Unix/Linux/macOS/BSD when directory fds reject fsync on virtual/network mounts.
+        return true;
+    }
+    false
+}
+
 #[cfg(unix)]
 fn sync_parent_dir(target: &Path) -> Result<()> {
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let dir = File::open(parent)?;
-    dir.sync_all()?;
-    Ok(())
+    match File::open(parent).and_then(|dir| dir.sync_all()) {
+        Ok(()) => Ok(()),
+        Err(err) if is_best_effort_dir_sync_error(&err) => Ok(()),
+        Err(err) => Err(PqVaultError::Io(err)),
+    }
 }
 
 /// Commit a synced, closed temporary file to `target`.
@@ -165,6 +185,19 @@ pub(crate) fn commit_temp_file(
     Ok(())
 }
 
+/// Write `bytes` into a synced, closed temp file alongside `target` without committing yet.
+pub(crate) fn prepare_temp_file(
+    target: &Path,
+    bytes: &[u8],
+    access: FileAccess,
+) -> Result<(TempFileGuard, PathBuf)> {
+    let (mut file, guard, temp_path) = create_temp_alongside(target, access)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    Ok((guard, temp_path))
+}
+
 /// Atomically write `bytes` to `target`, syncing before close and enforcing `access` permissions.
 pub(crate) fn write_atomic_bytes(
     target: &Path,
@@ -173,9 +206,42 @@ pub(crate) fn write_atomic_bytes(
     force: bool,
 ) -> Result<()> {
     ensure_can_write(target, force)?;
-    let (mut file, mut guard, temp_path) = create_temp_alongside(target, access)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
+    let (mut guard, temp_path) = prepare_temp_file(target, bytes, access)?;
     commit_temp_file(&temp_path, target, &mut guard, force)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_sync_error_classification_is_best_effort_only_for_expected_fs_errors() {
+        assert!(is_best_effort_dir_sync_error(&io::Error::from(
+            io::ErrorKind::InvalidInput
+        )));
+        assert!(is_best_effort_dir_sync_error(&io::Error::from(
+            io::ErrorKind::Unsupported
+        )));
+        assert!(is_best_effort_dir_sync_error(&io::Error::from(
+            io::ErrorKind::ReadOnlyFilesystem
+        )));
+
+        #[cfg(unix)]
+        {
+            assert!(is_best_effort_dir_sync_error(
+                &io::Error::from_raw_os_error(9) // EBADF
+            ));
+            assert!(!is_best_effort_dir_sync_error(
+                &io::Error::from_raw_os_error(5) // EIO
+            ));
+        }
+
+        // Genuine unexpected I/O errors must propagate
+        assert!(!is_best_effort_dir_sync_error(&io::Error::other(
+            "simulated EIO"
+        )));
+        assert!(!is_best_effort_dir_sync_error(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
 }

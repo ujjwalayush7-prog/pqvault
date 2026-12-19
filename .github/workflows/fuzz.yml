@@ -1,0 +1,44 @@
+name: Fuzz
+
+on:
+  schedule:
+    # Weekly on Sundays at 3:00 AM UTC
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: cargo-fuzz (nightly, 30s per target)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Cargo registry & fuzz build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> fuzz/target
+
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz || cargo install cargo-fuzz
+
+      - name: Fuzz PQK2 key parser (30s)
+        run: cargo +nightly fuzz run fuzz_pqk2 -- -max_total_time=30
+
+      - name: Fuzz PQV4 envelope parser (30s)
+        run: cargo +nightly fuzz run fuzz_pqv4 -- -max_total_time=30
+
+      - name: Fuzz PQS1 detached signature parser (30s)
+        run: cargo +nightly fuzz run fuzz_pqs1 -- -max_total_time=30

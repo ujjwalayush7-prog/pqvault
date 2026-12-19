@@ -322,13 +322,13 @@ proptest! {
             .expect("seal_stream");
         let mut dec_out = Vec::new();
         let mut cur_sealed = Cursor::new(&sealed);
-        let (_, status) = envelope::open_reader_to_writer_verified(
+        let (_, status) = envelope::open_reader_to_writer_atomic(
             enc_sk,
             &mut cur_sealed,
             &mut dec_out,
             Some(sign_pk),
         )
-        .expect("open_reader_to_writer_verified");
+        .expect("open_reader_to_writer_atomic");
         prop_assert_eq!(status, envelope::SignatureStatus::Verified);
         prop_assert_eq!(&dec_out, &payload);
 

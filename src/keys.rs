@@ -16,7 +16,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use zeroize::Zeroizing;
 
-use crate::fs_util::{FileAccess, write_atomic_bytes};
+use crate::fs_util::{FileAccess, commit_temp_file, prepare_temp_file, write_atomic_bytes};
 use crate::kem::{self, HybridPrivateKey, HybridPublicKey};
 use crate::sign::{self, SigningPrivateKey, SigningPublicKey};
 use crate::{PqVaultError, Result, fill_os_random};
@@ -754,6 +754,25 @@ impl Drop for CreatedFilesRollbackGuard {
     }
 }
 
+fn serialize_private_key_pem(
+    role: u8,
+    encrypted_label: &str,
+    unencrypted_label: &str,
+    raw_key: &[u8],
+    passphrase: Option<&str>,
+    kdf: Argon2Params,
+) -> Result<Zeroizing<String>> {
+    let (label, blob) = match passphrase {
+        Some(pass) => (
+            encrypted_label,
+            encode_encrypted_blob(role, raw_key, pass.as_bytes(), kdf)?,
+        ),
+        None => (unencrypted_label, encode_unencrypted_blob(role, raw_key)),
+    };
+    Ok(format_pem(label, &blob))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_keypair_bundle_inner(
     out_dir: &Path,
     enc: (&HybridPublicKey, &HybridPrivateKey),
@@ -762,6 +781,7 @@ fn write_keypair_bundle_inner(
     kdf: Argon2Params,
     force: bool,
     run_precheck: bool,
+    fail_prepare_at: Option<usize>,
 ) -> Result<()> {
     let (enc_pk, enc_sk) = enc;
     let (sign_pk, sign_sk) = sign;
@@ -777,27 +797,72 @@ fn write_keypair_bundle_inner(
         }
     }
 
+    // Serialize all 4 armored PEM payloads in memory before creating or touching files.
+    let enc_pub_pem = Zeroizing::new(serialize_encryption_public_key_pem(enc_pk));
+    let enc_key_raw = enc_sk.to_zeroizing_bytes();
+    let enc_key_pem = serialize_private_key_pem(
+        ROLE_ENC_PRIVATE,
+        LABEL_ENC_PRIVATE_ENCRYPTED,
+        LABEL_ENC_PRIVATE_UNENCRYPTED,
+        &enc_key_raw,
+        enc_passphrase,
+        kdf,
+    )?;
+    let sign_pub_pem = Zeroizing::new(serialize_signing_public_key_pem(sign_pk));
+    let sign_key_raw = sign_sk.to_zeroizing_bytes();
+    let sign_key_pem = serialize_private_key_pem(
+        ROLE_SIGN_PRIVATE,
+        LABEL_SIGN_PRIVATE_ENCRYPTED,
+        LABEL_SIGN_PRIVATE_UNENCRYPTED,
+        &sign_key_raw,
+        sign_passphrase,
+        kdf,
+    )?;
+
     std::fs::create_dir_all(out_dir)?;
 
+    // Phase 1: write and sync_all() all 4 temp files BEFORE committing any final path.
+    let mut prepared = Vec::with_capacity(4);
+    let specs: [(&Path, &[u8], FileAccess); 4] = [
+        (&enc_pub_path, enc_pub_pem.as_bytes(), FileAccess::Standard),
+        (&enc_key_path, enc_key_pem.as_bytes(), FileAccess::Secret),
+        (
+            &sign_pub_path,
+            sign_pub_pem.as_bytes(),
+            FileAccess::Standard,
+        ),
+        (&sign_key_path, sign_key_pem.as_bytes(), FileAccess::Secret),
+    ];
+    for (idx, (target, bytes, access)) in specs.into_iter().enumerate() {
+        if fail_prepare_at == Some(idx) {
+            return Err(PqVaultError::Io(std::io::Error::other(
+                "injected prepare failure",
+            )));
+        }
+        let (guard, temp_path) = prepare_temp_file(target, bytes, access)?;
+        prepared.push((target, guard, temp_path));
+    }
+
+    // Phase 2: commit all 4 prepared temp files in sequence, rolling back on non-force failure.
     let mut rollback = CreatedFilesRollbackGuard::new(!force);
-    save_encryption_public_key(&enc_pub_path, enc_pk, force)?;
-    rollback.record(&enc_pub_path);
-
-    save_encryption_private_key(&enc_key_path, enc_sk, enc_passphrase, kdf, force)?;
-    rollback.record(&enc_key_path);
-
-    save_signing_public_key(&sign_pub_path, sign_pk, force)?;
-    rollback.record(&sign_pub_path);
-
-    save_signing_private_key(&sign_key_path, sign_sk, sign_passphrase, kdf, force)?;
+    let mut iter = prepared.into_iter();
+    for step in 0..4 {
+        if let Some((target, mut guard, temp_path)) = iter.next() {
+            commit_temp_file(&temp_path, target, &mut guard, force)?;
+            if step < 3 {
+                rollback.record(target);
+            }
+        }
+    }
     rollback.disarm();
     Ok(())
 }
 
 /// Write a full `keygen` bundle (`enc.pub`, `enc.key`, `sign.pub`, `sign.key`) transactionally.
 ///
-/// When `force == false`, checks all 4 target paths upfront and best-effort deletes any newly
-/// created files from this call if writing a later file fails.
+/// Serializes, writes, and `sync_all()`s all 4 temp files (with `0o600` on private keys on Unix)
+/// before committing any final path. When `force == false`, checks all 4 target paths upfront
+/// and best-effort deletes any newly created files from this call if a later commit fails.
 pub fn save_keypair_bundle(
     out_dir: &Path,
     enc: (&HybridPublicKey, &HybridPrivateKey),
@@ -806,7 +871,7 @@ pub fn save_keypair_bundle(
     kdf: Argon2Params,
     force: bool,
 ) -> Result<()> {
-    write_keypair_bundle_inner(out_dir, enc, sign, passphrases, kdf, force, true)
+    write_keypair_bundle_inner(out_dir, enc, sign, passphrases, kdf, force, true, None)
 }
 
 #[cfg(test)]
@@ -1014,6 +1079,7 @@ mod tests {
             Argon2Params::default(),
             false,
             false,
+            None,
         );
         assert!(res.is_err());
 
@@ -1029,6 +1095,67 @@ mod tests {
         assert!(
             sign_pub_path.exists(),
             "pre-existing sign.pub must not be deleted"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".pqvault.tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "all temp files must be cleaned up");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keygen_force_prepare_failure_leaves_existing_files_untouched_and_cleans_temps() {
+        let (enc_pk, enc_sk) = kem::generate_keypair().expect("kem keygen");
+        let (sign_pk, sign_sk) = sign::generate_keypair().expect("sign keygen");
+
+        let dir = std::env::temp_dir().join(format!(
+            "pqvault_keygen_force_prepare_{}_{}",
+            std::process::id(),
+            getrandom::u64().expect("rng")
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let sentinels = [
+            ("enc.pub", b"old-enc-pub".as_slice()),
+            ("enc.key", b"old-enc-key".as_slice()),
+            ("sign.pub", b"old-sign-pub".as_slice()),
+            ("sign.key", b"old-sign-key".as_slice()),
+        ];
+        for (name, bytes) in sentinels {
+            fs::write(dir.join(name), bytes).expect("write sentinel");
+        }
+
+        // Fail while preparing temp #3 (after temps #0, #1, #2 are already synced on disk)
+        let res = write_keypair_bundle_inner(
+            &dir,
+            (&enc_pk, &enc_sk),
+            (&sign_pk, &sign_sk),
+            (None, None),
+            Argon2Params::default(),
+            true,
+            true,
+            Some(3),
+        );
+        assert!(res.is_err());
+
+        for (name, expected) in sentinels {
+            assert_eq!(
+                fs::read(dir.join(name)).expect("read existing"),
+                expected,
+                "{name} must remain untouched after --force prepare failure"
+            );
+        }
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".pqvault.tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "all uncommitted temp files must be cleaned up"
         );
 
         let _ = fs::remove_dir_all(&dir);

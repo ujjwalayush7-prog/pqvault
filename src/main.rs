@@ -1,5 +1,7 @@
 //! CLI entrypoint for `pqvault` v4.
 
+#![forbid(unsafe_code)]
+
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
@@ -45,6 +47,8 @@ enum Commands {
     Fingerprint(FingerprintArgs),
     /// Rotate or strip the passphrase on an existing PQK2 private key atomically
     Passwd(PasswdArgs),
+    /// Display header metadata for a PQV4 envelope without needing any private key
+    Inspect(InspectArgs),
     /// Benchmark X-Wing, RFC 10073 composite signatures, and 64 KiB PQV4 streaming vs. RSA-2048
     Bench,
 }
@@ -174,6 +178,15 @@ struct EncryptArgs {
     #[arg(long, value_name = "SIGN_KEY")]
     sign: Option<PathBuf>,
 
+    /// Chunk size for STREAM AES-256-GCM records (4 KiB..=1 MiB; accepts k/KiB, m/MiB, or raw bytes)
+    #[arg(
+        long,
+        value_name = "SIZE",
+        default_value = "64KiB",
+        value_parser = envelope::parse_chunk_size
+    )]
+    chunk_size: usize,
+
     #[command(flatten)]
     unlock: UnlockPassphraseOpts,
 }
@@ -208,6 +221,10 @@ struct DecryptArgs {
     /// Sender's composite signing public key (sign.pub); verified before committing plaintext
     #[arg(long, value_name = "SIGN_PUB")]
     verify: Option<PathBuf>,
+
+    /// Expected 128-bit signer public key fingerprint (hex, ignoring hyphens/spaces; requires --verify)
+    #[arg(long, value_name = "FINGERPRINT", requires = "verify")]
+    verify_fingerprint: Option<String>,
 
     /// Explicitly skip sender signature verification (UNSAFE on untrusted inputs)
     #[arg(long, action = ArgAction::SetTrue)]
@@ -257,6 +274,17 @@ struct VerifyArgs {
     /// Detached PQS1 signature file (defaults to `<in>.pqsig` for file inputs)
     #[arg(long, value_name = "FILE_PQSIG")]
     sig: Option<PathBuf>,
+
+    /// Expected 128-bit signer public key fingerprint (hex, ignoring hyphens/spaces)
+    #[arg(long, value_name = "FINGERPRINT")]
+    verify_fingerprint: Option<String>,
+}
+
+#[derive(Args)]
+struct InspectArgs {
+    /// Path to a PQV4 envelope file or `-` for stdin (reads header only)
+    #[arg(value_name = "FILE|-")]
+    input: PathBuf,
 }
 
 #[derive(Args)]
@@ -351,6 +379,14 @@ fn ensure_writable_target_if_file(path: &Path, force: bool) -> Result<()> {
         return Ok(());
     }
     ensure_can_write(path, force)
+}
+
+fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn strip_trailing_newlines(mut s: Zeroizing<String>) -> Zeroizing<String> {
@@ -670,11 +706,7 @@ fn cmd_encrypt(args: EncryptArgs) -> Result<()> {
 
     if let Some(expected_bytes) = expected_fp_bytes {
         let actual_bytes = recipient_pk.fingerprint_bytes();
-        let mut diff = 0u8;
-        for (&a, &b) in expected_bytes.iter().zip(actual_bytes.iter()) {
-            diff |= a ^ b;
-        }
-        if diff != 0 {
+        if !ct_eq_16(&expected_bytes, &actual_bytes) {
             return Err(PqVaultError::RecipientFingerprintMismatch {
                 expected: format_fingerprint_hex(&expected_bytes),
                 actual: actual_fp_str,
@@ -691,38 +723,50 @@ fn cmd_encrypt(args: EncryptArgs) -> Result<()> {
 
     let env_len = if in_is_stdin {
         let stdin = io::stdin();
-        let mut reader = BufReader::with_capacity(envelope::DEFAULT_CHUNK_SIZE, stdin.lock());
+        let mut reader = BufReader::with_capacity(args.chunk_size, stdin.lock());
         if out_is_stdout {
             let stdout = io::stdout();
-            let mut writer = BufWriter::with_capacity(envelope::DEFAULT_CHUNK_SIZE, stdout.lock());
-            let written =
-                envelope::seal_stream(&recipient_pk, &mut reader, &mut writer, signer_sk.as_ref())?;
+            let mut writer = BufWriter::with_capacity(args.chunk_size, stdout.lock());
+            let written = envelope::seal_stream_with_chunk_size(
+                &recipient_pk,
+                &mut reader,
+                &mut writer,
+                signer_sk.as_ref(),
+                args.chunk_size,
+            )?;
             io::Write::flush(&mut writer)?;
             written
         } else {
-            envelope::seal_reader_to_file(
+            envelope::seal_reader_to_file_with_chunk_size(
                 &recipient_pk,
                 &mut reader,
                 &args.out,
                 signer_sk.as_ref(),
+                args.chunk_size,
                 args.force,
             )?
         }
     } else if out_is_stdout {
         let in_file = File::open(&args.input)?;
-        let mut reader = BufReader::with_capacity(envelope::DEFAULT_CHUNK_SIZE, in_file);
+        let mut reader = BufReader::with_capacity(args.chunk_size, in_file);
         let stdout = io::stdout();
-        let mut writer = BufWriter::with_capacity(envelope::DEFAULT_CHUNK_SIZE, stdout.lock());
-        let written =
-            envelope::seal_stream(&recipient_pk, &mut reader, &mut writer, signer_sk.as_ref())?;
+        let mut writer = BufWriter::with_capacity(args.chunk_size, stdout.lock());
+        let written = envelope::seal_stream_with_chunk_size(
+            &recipient_pk,
+            &mut reader,
+            &mut writer,
+            signer_sk.as_ref(),
+            args.chunk_size,
+        )?;
         io::Write::flush(&mut writer)?;
         written
     } else {
-        let (_, written) = envelope::seal_file(
+        let (_, written) = envelope::seal_file_with_chunk_size(
             &recipient_pk,
             &args.input,
             &args.out,
             signer_sk.as_ref(),
+            args.chunk_size,
             args.force,
         )?;
         written
@@ -745,6 +789,11 @@ fn cmd_encrypt(args: EncryptArgs) -> Result<()> {
 }
 
 fn cmd_decrypt(args: DecryptArgs) -> Result<()> {
+    let expected_signer_fp = match args.verify_fingerprint {
+        Some(ref raw_fp) => Some(parse_fingerprint_hex(raw_fp)?),
+        None => None,
+    };
+
     let out_is_stdout = is_dash(&args.out);
     let in_is_stdin = is_dash(&args.input);
     ensure_writable_target_if_file(&args.out, args.force)?;
@@ -753,6 +802,16 @@ fn cmd_decrypt(args: DecryptArgs) -> Result<()> {
         Some(path) => Some(keys::load_signing_public_key(path)?),
         None => None,
     };
+
+    if let (Some(expected_bytes), Some(sign_pk)) = (expected_signer_fp, expected_signer.as_ref()) {
+        let actual_bytes = sign_pk.fingerprint_bytes();
+        if !ct_eq_16(&expected_bytes, &actual_bytes) {
+            return Err(PqVaultError::ExpectedSignerFingerprintMismatch {
+                expected: format_fingerprint_hex(&expected_bytes),
+                actual: sign_pk.fingerprint(),
+            });
+        }
+    }
 
     let recipient_sk = keys::load_encryption_private_key_with(&args.key, || {
         resolve_unlock_passphrase(&args.unlock, &args.key.display().to_string(), in_is_stdin)
@@ -764,14 +823,14 @@ fn cmd_decrypt(args: DecryptArgs) -> Result<()> {
         if out_is_stdout {
             let stdout = io::stdout();
             let mut writer = stdout.lock();
-            envelope::open_reader_to_writer_verified(
+            envelope::open_reader_to_writer_atomic(
                 &recipient_sk,
                 &mut reader,
                 &mut writer,
                 expected_signer.as_ref(),
             )?
         } else {
-            envelope::open_reader_to_file_verified(
+            envelope::open_reader_to_file_atomic(
                 &recipient_sk,
                 &mut reader,
                 &args.out,
@@ -784,14 +843,14 @@ fn cmd_decrypt(args: DecryptArgs) -> Result<()> {
         let mut reader = BufReader::with_capacity(envelope::DEFAULT_CHUNK_SIZE, in_file);
         let stdout = io::stdout();
         let mut writer = stdout.lock();
-        envelope::open_reader_to_writer_verified(
+        envelope::open_reader_to_writer_atomic(
             &recipient_sk,
             &mut reader,
             &mut writer,
             expected_signer.as_ref(),
         )?
     } else {
-        envelope::open_file_verified(
+        envelope::open_file_atomic(
             &recipient_sk,
             &args.input,
             &args.out,
@@ -799,6 +858,12 @@ fn cmd_decrypt(args: DecryptArgs) -> Result<()> {
             args.force,
         )?
     };
+
+    if sig_status == SignatureStatus::Verified
+        && let Some(sign_pk) = expected_signer.as_ref()
+    {
+        eprintln!("Verified signer fingerprint: {}", sign_pk.fingerprint());
+    }
 
     if sig_status == SignatureStatus::PresentUnverified {
         eprintln!(
@@ -922,6 +987,11 @@ fn cmd_sign(args: SignArgs) -> Result<()> {
 }
 
 fn cmd_verify(args: VerifyArgs) -> Result<()> {
+    let expected_signer_fp = match args.verify_fingerprint {
+        Some(ref raw_fp) => Some(parse_fingerprint_hex(raw_fp)?),
+        None => None,
+    };
+
     let in_is_stdin = is_dash(&args.input);
     let sig_path = match args.sig {
         Some(p) => p,
@@ -936,6 +1006,16 @@ fn cmd_verify(args: VerifyArgs) -> Result<()> {
     };
 
     let pk = keys::load_signing_public_key(&args.key)?;
+    if let Some(expected_bytes) = expected_signer_fp {
+        let actual_bytes = pk.fingerprint_bytes();
+        if !ct_eq_16(&expected_bytes, &actual_bytes) {
+            return Err(PqVaultError::ExpectedSignerFingerprintMismatch {
+                expected: format_fingerprint_hex(&expected_bytes),
+                actual: pk.fingerprint(),
+            });
+        }
+    }
+
     let verified = if in_is_stdin {
         let stdin = io::stdin();
         let mut reader = BufReader::with_capacity(64 * 1024, stdin.lock());
@@ -944,6 +1024,10 @@ fn cmd_verify(args: VerifyArgs) -> Result<()> {
         detached::verify_file(&pk, &args.input, &sig_path)?
     };
 
+    eprintln!(
+        "Verified signer fingerprint: {}",
+        verified.signer_fingerprint
+    );
     println!(
         "Verified {} against {} (PQS1, id-MLDSA65-Ed25519-SHA512).",
         args.input.display(),
@@ -1065,6 +1149,39 @@ fn cmd_passwd(args: PasswdArgs) -> Result<()> {
     Ok(())
 }
 
+fn cmd_inspect(args: InspectArgs) -> Result<()> {
+    let info = if is_dash(&args.input) {
+        let stdin = io::stdin();
+        let mut reader = stdin.lock();
+        envelope::inspect_reader(&mut reader, None)?
+    } else {
+        envelope::inspect_file(&args.input)?
+    };
+
+    println!("File        : {}", args.input.display());
+    println!(
+        "Format      : {} (version 0x{:02x})",
+        info.format, info.version
+    );
+    println!("Flags       : 0x{:02x}", info.flags);
+    println!(
+        "Signature   : {}",
+        if info.signed {
+            format!("present (PQVS composite trailer, {} B)", info.trailer_bytes)
+        } else {
+            "none (unsigned)".to_string()
+        }
+    );
+    println!("Chunk size  : {} bytes", info.chunk_size);
+    println!("KEM CT size : {} bytes (X-Wing)", info.kem_ct_bytes);
+    println!("Header size : {} bytes", info.header_bytes);
+    match info.total_file_bytes {
+        Some(total) => println!("Total size  : {total} bytes"),
+        None => println!("Total size  : (stdin stream)"),
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Keygen(args) => cmd_keygen(args),
@@ -1074,11 +1191,18 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Verify(args) => cmd_verify(args),
         Commands::Fingerprint(args) => cmd_fingerprint(args),
         Commands::Passwd(args) => cmd_passwd(args),
+        Commands::Inspect(args) => cmd_inspect(args),
         Commands::Bench => bench::run_benchmarks(),
     }
 }
 
 fn main() {
+    #[cfg(unix)]
+    {
+        // Best-effort core-dump suppression so decrypted keys/plaintext never land in core files.
+        let _ = rlimit::setrlimit(rlimit::Resource::CORE, 0, 0);
+    }
+
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(err) => {

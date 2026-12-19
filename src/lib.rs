@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `pqvault` v4: experimental post-RSA encryption, decryption, and digital signing library.
 //!
 //! Combines:
@@ -76,6 +78,9 @@ pub enum PqVaultError {
     #[error("recipient fingerprint mismatch: expected {expected}, got {actual}")]
     RecipientFingerprintMismatch { expected: String, actual: String },
 
+    #[error("sender fingerprint mismatch: expected {expected}, got {actual}")]
+    ExpectedSignerFingerprintMismatch { expected: String, actual: String },
+
     #[error(
         "detached signature digest mismatch (target file modified or does not match signature)"
     )]
@@ -102,6 +107,7 @@ impl PqVaultError {
             | Self::MissingSignature
             | Self::AuthenticationFailed
             | Self::SignerFingerprintMismatch
+            | Self::ExpectedSignerFingerprintMismatch { .. }
             | Self::RecipientFingerprintMismatch { .. }
             | Self::DigestMismatch
             | Self::NonContributoryX25519 => 2,

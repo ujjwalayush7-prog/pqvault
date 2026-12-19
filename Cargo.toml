@@ -1,6 +1,6 @@
 [package]
 name = "pqvault"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.89"
 description = "Experimental post-quantum file encryption and signing CLI using IETF X-Wing (ML-KEM-768 + X25519) and RFC 10073 Composite ML-DSA-65 + Ed25519"
@@ -26,5 +26,10 @@ thiserror = "2.0.21"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
 
+[target.'cfg(unix)'.dependencies]
+rlimit = "0.12.0"
+
 [dev-dependencies]
+ml-dsa = "0.1.3"
+ml-kem = { version = "0.3.8", features = ["getrandom"] }
 proptest = "1.12.0"

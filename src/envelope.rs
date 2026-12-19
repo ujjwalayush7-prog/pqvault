@@ -72,7 +72,10 @@ pub const ENVELOPE_FOOTER_LEN: usize = 4 + COMPOSITE_SIG_LEN; // 3,377 bytes
 
 const STREAM_KEY_DOMAIN: &[u8] = b"PQVAULT-V4-STREAM-KEY";
 
-/// Verification outcome reported after [`open_file_verified`] / [`open_reader_to_writer_verified`].
+/// Verification outcome reported after [`open_file_atomic`] / [`open_reader_to_writer_atomic`].
+///
+/// Atomic commit/spooling is always gated on full AEAD chunk authentication; composite signature
+/// verification is enforced only when `expected_signer` is `Some`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureStatus {
     /// Envelope was signed and strictly verified against the expected `--verify` key
@@ -82,6 +85,113 @@ pub enum SignatureStatus {
     PresentUnverified,
     /// Envelope is unsigned.
     Unsigned,
+}
+
+/// Header metadata extracted by [`inspect_reader`] / [`inspect_file`] without decrypting payload bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvelopeInfo {
+    pub format: &'static str,
+    pub version: u8,
+    pub flags: u8,
+    pub signed: bool,
+    pub chunk_size: usize,
+    pub kem_ct_bytes: usize,
+    pub header_bytes: usize,
+    pub trailer_bytes: usize,
+    pub total_file_bytes: Option<u64>,
+}
+
+/// Parse a CLI chunk-size string into a validated byte count within `[4096, 1_048_576]`.
+///
+/// Accepts raw integers (optional `B` suffix) and case-insensitive `k`/`KiB` (`× 1,024`)
+/// or `m`/`MiB` (`× 1,048,576`) suffixes.
+pub fn parse_chunk_size(input: &str) -> std::result::Result<usize, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("chunk size cannot be empty".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (digits, multiplier): (&str, usize) = if let Some(s) = lower.strip_suffix("kib") {
+        (s, 1024)
+    } else if let Some(s) = lower.strip_suffix("mib") {
+        (s, 1_048_576)
+    } else if let Some(s) = lower.strip_suffix('k') {
+        (s, 1024)
+    } else if let Some(s) = lower.strip_suffix('m') {
+        (s, 1_048_576)
+    } else if let Some(s) = lower.strip_suffix('b') {
+        (s, 1)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let digits = digits.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid chunk size `{input}`; expected integer bytes or suffix k/KiB/m/MiB (e.g. 4k, 64KiB, 256k, 1m)"
+        ));
+    }
+    let value = digits
+        .parse::<usize>()
+        .map_err(|_| format!("chunk size `{input}` overflows integer range"))?;
+    let bytes = value
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("chunk size `{input}` overflows integer range"))?;
+    if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&bytes) {
+        return Err(format!(
+            "chunk size {bytes} bytes out of valid range [{MIN_CHUNK_SIZE}, {MAX_CHUNK_SIZE}] (4 KiB..=1 MiB)"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Inspect only the `1,146`-byte `PQV4` header from `reader` without decrypting or buffering payload data.
+pub fn inspect_reader<R: Read>(
+    reader: &mut R,
+    total_file_bytes: Option<u64>,
+) -> Result<EnvelopeInfo> {
+    let mut header_raw = [0u8; ENVELOPE_HEADER_LEN];
+    reader.read_exact(&mut header_raw).map_err(|_| {
+        PqVaultError::InvalidEnvelope("envelope truncated before header end".into())
+    })?;
+    let header = Pqv4Header::parse(header_raw)?;
+    let signed = header.is_signed();
+    let trailer_bytes = if signed { ENVELOPE_FOOTER_LEN } else { 0 };
+
+    if let Some(total) = total_file_bytes {
+        let min_len = u64::try_from(ENVELOPE_HEADER_LEN)
+            .ok()
+            .and_then(|v| v.checked_add(u64::try_from(CHUNK_RECORD_PREFIX_LEN).ok()?))
+            .and_then(|v| v.checked_add(u64::try_from(AEAD_TAG_LEN).ok()?))
+            .and_then(|v| v.checked_add(u64::try_from(trailer_bytes).ok()?))
+            .ok_or_else(|| {
+                PqVaultError::InvalidEnvelope("minimum envelope size overflow".into())
+            })?;
+        if total < min_len {
+            return Err(PqVaultError::InvalidEnvelope(format!(
+                "envelope truncated ({total} bytes < minimum {min_len} bytes for {} PQV4)",
+                if signed { "signed" } else { "unsigned" }
+            )));
+        }
+    }
+
+    Ok(EnvelopeInfo {
+        format: "PQV4",
+        version: header.raw[OFF_VERSION],
+        flags: header.flags,
+        signed,
+        chunk_size: header.chunk_size,
+        kem_ct_bytes: XWING_CT_LEN,
+        header_bytes: ENVELOPE_HEADER_LEN,
+        trailer_bytes,
+        total_file_bytes,
+    })
+}
+
+/// Inspect a `PQV4` envelope file header on disk without needing any private key or reading the payload.
+pub fn inspect_file(path: &Path) -> Result<EnvelopeInfo> {
+    let mut file = File::open(path)?;
+    let total_len = file.metadata()?.len();
+    inspect_reader(&mut file, Some(total_len))
 }
 
 /// Decrypted in-memory payload along with its signature verification status.
@@ -445,9 +555,9 @@ pub fn seal_stream_with_chunk_size<R: Read, W: Write>(
 /// # Security Warning
 /// Because encryption is streamed single-pass before the trailing `PQVS` composite signature at EOF
 /// can be verified, this internal helper writes decrypted plaintext into `writer` *before* EOF
-/// signature authentication completes. External callers MUST use [`open_file_verified`],
-/// [`open_reader_to_file_verified`], [`open_reader_to_writer_verified`], or [`open_bytes`] so no
-/// unverified plaintext is ever committed or emitted.
+/// signature authentication completes. External callers MUST use [`open_file_atomic`],
+/// [`open_reader_to_file_atomic`], [`open_reader_to_writer_atomic`], or [`open_bytes`] so no
+/// unauthenticated plaintext is ever committed or emitted.
 pub(crate) fn open_stream_unverified<R: Read, W: Write>(
     recipient_sk: &HybridPrivateKey,
     reader: &mut R,
@@ -590,7 +700,8 @@ pub(crate) fn open_stream_unverified<R: Read, W: Write>(
     }
 }
 
-/// Stream-encrypt an arbitrary `Read` source into `out_path` atomically (synced before commit).
+/// Stream-encrypt an arbitrary `Read` source into `out_path` atomically (synced before commit)
+/// using the default `64 KiB` chunk size.
 pub fn seal_reader_to_file<R: Read>(
     recipient_pk: &HybridPublicKey,
     reader: &mut R,
@@ -598,11 +709,37 @@ pub fn seal_reader_to_file<R: Read>(
     signer_sk: Option<&SigningPrivateKey>,
     force: bool,
 ) -> Result<u64> {
+    seal_reader_to_file_with_chunk_size(
+        recipient_pk,
+        reader,
+        out_path,
+        signer_sk,
+        DEFAULT_CHUNK_SIZE,
+        force,
+    )
+}
+
+/// Stream-encrypt an arbitrary `Read` source into `out_path` atomically with a validated custom
+/// chunk size (`4 KiB..=1 MiB`).
+pub fn seal_reader_to_file_with_chunk_size<R: Read>(
+    recipient_pk: &HybridPublicKey,
+    reader: &mut R,
+    out_path: &Path,
+    signer_sk: Option<&SigningPrivateKey>,
+    chunk_size: usize,
+    force: bool,
+) -> Result<u64> {
+    if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size) {
+        return Err(PqVaultError::InvalidEnvelope(format!(
+            "chunk_size {chunk_size} out of safe bounds [{MIN_CHUNK_SIZE}, {MAX_CHUNK_SIZE}]"
+        )));
+    }
     ensure_can_write(out_path, force)?;
     let (temp_file, mut guard, temp_path) = create_temp_alongside(out_path, FileAccess::Standard)?;
     let written = {
-        let mut writer = BufWriter::with_capacity(DEFAULT_CHUNK_SIZE, temp_file);
-        let bytes = seal_stream(recipient_pk, reader, &mut writer, signer_sk)?;
+        let mut writer = BufWriter::with_capacity(chunk_size, temp_file);
+        let bytes =
+            seal_stream_with_chunk_size(recipient_pk, reader, &mut writer, signer_sk, chunk_size)?;
         let file = writer
             .into_inner()
             .map_err(|e| PqVaultError::Io(e.into_error()))?;
@@ -614,7 +751,8 @@ pub fn seal_reader_to_file<R: Read>(
     Ok(written)
 }
 
-/// Stream-encrypt `in_path` into `out_path` atomically (`sync_all()` + overwrite refusal).
+/// Stream-encrypt `in_path` into `out_path` atomically (`sync_all()` + overwrite refusal)
+/// using the default `64 KiB` chunk size.
 pub fn seal_file(
     recipient_pk: &HybridPublicKey,
     in_path: &Path,
@@ -622,17 +760,49 @@ pub fn seal_file(
     signer_sk: Option<&SigningPrivateKey>,
     force: bool,
 ) -> Result<(u64, u64)> {
+    seal_file_with_chunk_size(
+        recipient_pk,
+        in_path,
+        out_path,
+        signer_sk,
+        DEFAULT_CHUNK_SIZE,
+        force,
+    )
+}
+
+/// Stream-encrypt `in_path` into `out_path` atomically with a validated custom chunk size (`4 KiB..=1 MiB`).
+pub fn seal_file_with_chunk_size(
+    recipient_pk: &HybridPublicKey,
+    in_path: &Path,
+    out_path: &Path,
+    signer_sk: Option<&SigningPrivateKey>,
+    chunk_size: usize,
+    force: bool,
+) -> Result<(u64, u64)> {
+    if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size) {
+        return Err(PqVaultError::InvalidEnvelope(format!(
+            "chunk_size {chunk_size} out of safe bounds [{MIN_CHUNK_SIZE}, {MAX_CHUNK_SIZE}]"
+        )));
+    }
     ensure_can_write(out_path, force)?;
     let in_file = File::open(in_path)?;
     let input_len = in_file.metadata()?.len();
-    let mut reader = BufReader::with_capacity(DEFAULT_CHUNK_SIZE, in_file);
-    let written = seal_reader_to_file(recipient_pk, &mut reader, out_path, signer_sk, force)?;
+    let mut reader = BufReader::with_capacity(chunk_size, in_file);
+    let written = seal_reader_to_file_with_chunk_size(
+        recipient_pk,
+        &mut reader,
+        out_path,
+        signer_sk,
+        chunk_size,
+        force,
+    )?;
     Ok((input_len, written))
 }
 
-/// Verify and stream-decrypt `reader` single-pass into a `0600` temp file, syncing and
-/// atomically committing to `out_path` ONLY after full authentication succeeds.
-pub fn open_reader_to_file_verified<R: Read>(
+/// Stream-decrypt `reader` single-pass into a `0600` temp file, syncing and atomically
+/// committing to `out_path` ONLY after full AEAD chunk authentication (and optional composite
+/// signature verification when `expected_signer` is `Some`) succeeds.
+pub fn open_reader_to_file_atomic<R: Read>(
     recipient_sk: &HybridPrivateKey,
     reader: &mut R,
     out_path: &Path,
@@ -656,9 +826,10 @@ pub fn open_reader_to_file_verified<R: Read>(
     Ok((out_len, sig_status))
 }
 
-/// Verify and stream-decrypt `in_path` into a `0600` sibling temp file, atomically
-/// committing to `out_path` only on 100% success.
-pub fn open_file_verified(
+/// Stream-decrypt `in_path` into a `0600` sibling temp file, atomically committing to `out_path`
+/// only after full AEAD chunk authentication (and optional composite signature verification when
+/// `expected_signer` is `Some`) succeeds.
+pub fn open_file_atomic(
     recipient_sk: &HybridPrivateKey,
     in_path: &Path,
     out_path: &Path,
@@ -668,13 +839,13 @@ pub fn open_file_verified(
     ensure_can_write(out_path, force)?;
     let in_file = File::open(in_path)?;
     let mut reader = BufReader::with_capacity(DEFAULT_CHUNK_SIZE, in_file);
-    open_reader_to_file_verified(recipient_sk, &mut reader, out_path, expected_signer, force)
+    open_reader_to_file_atomic(recipient_sk, &mut reader, out_path, expected_signer, force)
 }
 
-/// Verify and decrypt `reader` into an ephemeral `0600` temp file in `$TMPDIR` first,
-/// emitting plaintext to `stdout_writer` ONLY after every chunk AEAD tag AND the composite
-/// signature verify cleanly.
-pub fn open_reader_to_writer_verified<R: Read, W: Write>(
+/// Stream-decrypt `reader` into an ephemeral `0600` temp file in `$TMPDIR` first, emitting
+/// plaintext to `stdout_writer` ONLY after every AEAD chunk tag (and optional composite signature
+/// when `expected_signer` is `Some`) authenticates cleanly.
+pub fn open_reader_to_writer_atomic<R: Read, W: Write>(
     recipient_sk: &HybridPrivateKey,
     reader: &mut R,
     stdout_writer: &mut W,
@@ -884,7 +1055,7 @@ mod tests {
         let out_path = dir.join("recovered.bin");
         fs::write(&bad_in_path, &bad_ed_sig).expect("write bad pqv");
 
-        let res = open_file_verified(
+        let res = open_file_atomic(
             &bob_sk,
             &bad_in_path,
             &out_path,
@@ -906,7 +1077,7 @@ mod tests {
 
         // 9) Spooled stdout helper emits ZERO bytes when trailing signature fails verification
         let mut fake_stdout = Vec::new();
-        let stdout_res = open_reader_to_writer_verified(
+        let stdout_res = open_reader_to_writer_atomic(
             &bob_sk,
             &mut Cursor::new(&bad_ed_sig),
             &mut fake_stdout,
@@ -975,5 +1146,80 @@ mod tests {
                 "unexpected error for {expected_tag}: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn parse_chunk_size_accepts_suffixes_and_enforces_bounds() {
+        assert_eq!(parse_chunk_size("4096").expect("raw min"), 4_096);
+        assert_eq!(parse_chunk_size("4k").expect("4k"), 4_096);
+        assert_eq!(parse_chunk_size("4KiB").expect("4KiB"), 4_096);
+        assert_eq!(parse_chunk_size("64K").expect("64K"), 65_536);
+        assert_eq!(parse_chunk_size("256kib").expect("256kib"), 262_144);
+        assert_eq!(parse_chunk_size("1m").expect("1m"), 1_048_576);
+        assert_eq!(parse_chunk_size("1MiB").expect("1MiB"), 1_048_576);
+        assert_eq!(parse_chunk_size("1048576B").expect("raw max"), 1_048_576);
+        assert_eq!(parse_chunk_size("  64 KiB ").expect("whitespace"), 65_536);
+
+        for bad in ["", "0", "4095", "1048577", "2k", "2m", "64g", "abc", "-64k"] {
+            assert!(
+                parse_chunk_size(bad).is_err(),
+                "expected error for chunk size `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_reader_reports_exact_header_fields_and_rejects_truncation() {
+        let (bob_pk, _) = kem::generate_keypair().expect("bob kem");
+        let (_, alice_sk) = sign::generate_keypair().expect("alice sign");
+
+        let payload = b"inspect header check";
+        let mut unsigned = Vec::new();
+        seal_stream_with_chunk_size(
+            &bob_pk,
+            &mut Cursor::new(payload),
+            &mut unsigned,
+            None,
+            4_096,
+        )
+        .expect("seal unsigned 4k");
+        let info_u = inspect_reader(&mut Cursor::new(&unsigned), Some(unsigned.len() as u64))
+            .expect("inspect unsigned");
+        assert_eq!(info_u.format, "PQV4");
+        assert_eq!(info_u.version, 0x04);
+        assert_eq!(info_u.flags, 0x00);
+        assert!(!info_u.signed);
+        assert_eq!(info_u.chunk_size, 4_096);
+        assert_eq!(info_u.kem_ct_bytes, XWING_CT_LEN);
+        assert_eq!(info_u.header_bytes, ENVELOPE_HEADER_LEN);
+        assert_eq!(info_u.trailer_bytes, 0);
+        assert_eq!(info_u.total_file_bytes, Some(unsigned.len() as u64));
+
+        let mut signed = Vec::new();
+        seal_stream_with_chunk_size(
+            &bob_pk,
+            &mut Cursor::new(payload),
+            &mut signed,
+            Some(&alice_sk),
+            262_144,
+        )
+        .expect("seal signed 256k");
+        let info_s = inspect_reader(&mut Cursor::new(&signed), Some(signed.len() as u64))
+            .expect("inspect signed");
+        assert!(info_s.signed);
+        assert_eq!(info_s.flags, FLAG_SIGNED);
+        assert_eq!(info_s.chunk_size, 262_144);
+        assert_eq!(info_s.trailer_bytes, ENVELOPE_FOOTER_LEN);
+
+        // Header-only truncated file fails when total_file_bytes is known
+        assert!(
+            inspect_reader(
+                &mut Cursor::new(&signed[..ENVELOPE_HEADER_LEN]),
+                Some(ENVELOPE_HEADER_LEN as u64)
+            )
+            .is_err()
+        );
+        // Truncated inside header fails even when total_file_bytes is unknown (stdin)
+        assert!(inspect_reader(&mut Cursor::new(&signed[..100]), None).is_err());
     }
 }

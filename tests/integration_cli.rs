@@ -897,3 +897,223 @@ fn cli_unix_rejects_open_passphrase_file_permissions() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_inspect_verify_fingerprint_and_custom_chunk_sizes() {
+    let bin = env!("CARGO_BIN_EXE_pqvault");
+    let root = temp_test_dir("v042_features");
+    let alice_dir = root.join("alice");
+    let bob_dir = root.join("bob");
+    let pass_file = root.join("test.pass");
+    write_passphrase_file(&pass_file, "v042-cli-strong-passphrase\n");
+
+    for dir in [&alice_dir, &bob_dir] {
+        let out = Command::new(bin)
+            .args(["keygen", "--out"])
+            .arg(dir)
+            .arg("--passphrase-file")
+            .arg(&pass_file)
+            .output()
+            .expect("keygen");
+        assert_eq!(out.status.code(), Some(0));
+    }
+
+    let alice_fp_out = Command::new(bin)
+        .args(["fingerprint", "--key"])
+        .arg(alice_dir.join("sign.pub"))
+        .output()
+        .expect("alice sign fp");
+    assert_eq!(alice_fp_out.status.code(), Some(0));
+    let alice_fp = extract_fingerprint_from_stdout(&String::from_utf8_lossy(&alice_fp_out.stdout));
+    let alice_fp_compact = alice_fp.replace('-', "").to_ascii_lowercase();
+
+    let bob_fp_out = Command::new(bin)
+        .args(["fingerprint", "--key"])
+        .arg(bob_dir.join("sign.pub"))
+        .output()
+        .expect("bob sign fp");
+    assert_eq!(bob_fp_out.status.code(), Some(0));
+    let bob_fp = extract_fingerprint_from_stdout(&String::from_utf8_lossy(&bob_fp_out.stdout));
+
+    // Reject invalid / out-of-range --chunk-size values
+    let payload_path = root.join("chunk_payload.bin");
+    let payload: Vec<u8> = (0..18_000usize)
+        .map(|i| ((i * 53 + 7) & 0xFF) as u8)
+        .collect();
+    fs::write(&payload_path, &payload).expect("write payload");
+
+    for bad_cs in ["4095", "2m", "bad"] {
+        let out = Command::new(bin)
+            .args(["encrypt", "--recipient"])
+            .arg(bob_dir.join("enc.pub"))
+            .args(["--chunk-size", bad_cs, "--in"])
+            .arg(&payload_path)
+            .arg("--out")
+            .arg(root.join("bad_cs.pqv"))
+            .output()
+            .expect("encrypt bad chunk-size");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 for chunk-size `{bad_cs}`"
+        );
+    }
+
+    // Round-trip 4k, 256k, and 1m chunk sizes + inspect exact header metadata
+    for (flag, expected_bytes) in [("4k", 4_096usize), ("256k", 262_144), ("1m", 1_048_576)] {
+        let pqv = root.join(format!("signed_{flag}.pqv"));
+        let enc_out = Command::new(bin)
+            .args(["encrypt", "--recipient"])
+            .arg(bob_dir.join("enc.pub"))
+            .args(["--chunk-size", flag, "--in"])
+            .arg(&payload_path)
+            .arg("--out")
+            .arg(&pqv)
+            .arg("--sign")
+            .arg(alice_dir.join("sign.key"))
+            .arg("--passphrase-file")
+            .arg(&pass_file)
+            .output()
+            .expect("encrypt custom chunk");
+        assert_eq!(enc_out.status.code(), Some(0));
+
+        let inspect_out = Command::new(bin)
+            .args(["inspect"])
+            .arg(&pqv)
+            .output()
+            .expect("inspect signed");
+        assert_eq!(inspect_out.status.code(), Some(0));
+        let inspect_txt = String::from_utf8_lossy(&inspect_out.stdout);
+        assert!(inspect_txt.contains("Format      : PQV4 (version 0x04)"));
+        assert!(inspect_txt.contains("Flags       : 0x01"));
+        assert!(inspect_txt.contains(&format!("Chunk size  : {expected_bytes} bytes")));
+        assert!(inspect_txt.contains("present (PQVS composite trailer, 3377 B)"));
+
+        let dec = root.join(format!("dec_{flag}.bin"));
+        let dec_out = Command::new(bin)
+            .args(["decrypt", "--key"])
+            .arg(bob_dir.join("enc.key"))
+            .arg("--in")
+            .arg(&pqv)
+            .arg("--out")
+            .arg(&dec)
+            .arg("--verify")
+            .arg(alice_dir.join("sign.pub"))
+            .args([
+                "--verify-fingerprint",
+                &alice_fp_compact,
+                "--passphrase-file",
+            ])
+            .arg(&pass_file)
+            .output()
+            .expect("decrypt pinned");
+        assert_eq!(dec_out.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&dec_out.stderr).contains(&alice_fp));
+        assert_eq!(fs::read(&dec).expect("read dec"), payload);
+    }
+
+    // Inspect unsigned envelope
+    let unsigned_pqv = root.join("unsigned.pqv");
+    let enc_u = Command::new(bin)
+        .args(["encrypt", "--recipient"])
+        .arg(bob_dir.join("enc.pub"))
+        .arg("--in")
+        .arg(&payload_path)
+        .arg("--out")
+        .arg(&unsigned_pqv)
+        .output()
+        .expect("encrypt unsigned");
+    assert_eq!(enc_u.status.code(), Some(0));
+    let inspect_u = Command::new(bin)
+        .args(["inspect"])
+        .arg(&unsigned_pqv)
+        .output()
+        .expect("inspect unsigned");
+    assert_eq!(inspect_u.status.code(), Some(0));
+    let inspect_u_txt = String::from_utf8_lossy(&inspect_u.stdout);
+    assert!(inspect_u_txt.contains("Flags       : 0x00"));
+    assert!(inspect_u_txt.contains("none (unsigned)"));
+    assert!(inspect_u_txt.contains("Chunk size  : 65536 bytes"));
+
+    // Inspect invalid & truncated files -> non-zero exit
+    let bad_file = root.join("not_a_pqv.bin");
+    fs::write(&bad_file, b"garbage bytes").expect("write garbage");
+    assert_ne!(
+        Command::new(bin)
+            .args(["inspect"])
+            .arg(&bad_file)
+            .output()
+            .expect("inspect bad")
+            .status
+            .code(),
+        Some(0)
+    );
+    let trunc_file = root.join("trunc_header.pqv");
+    fs::write(
+        &trunc_file,
+        &fs::read(&unsigned_pqv).expect("read pqv")[..1146],
+    )
+    .expect("write trunc");
+    assert_ne!(
+        Command::new(bin)
+            .args(["inspect"])
+            .arg(&trunc_file)
+            .output()
+            .expect("inspect trunc")
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Mismatched --verify-fingerprint on decrypt fails with exit code 2 before writing output
+    let signed_4k = root.join("signed_4k.pqv");
+    let blocked_out = root.join("blocked_dec.bin");
+    let bad_pin_dec = Command::new(bin)
+        .args(["decrypt", "--key"])
+        .arg(bob_dir.join("enc.key"))
+        .arg("--in")
+        .arg(&signed_4k)
+        .arg("--out")
+        .arg(&blocked_out)
+        .arg("--verify")
+        .arg(alice_dir.join("sign.pub"))
+        .args(["--verify-fingerprint", &bob_fp, "--passphrase-file"])
+        .arg(&pass_file)
+        .output()
+        .expect("decrypt wrong verify-fingerprint");
+    assert_eq!(bad_pin_dec.status.code(), Some(2));
+    assert!(!blocked_out.exists());
+
+    // Detached sign + verify --verify-fingerprint matching (prints to stderr) & mismatching (exit 2)
+    let sign_out = Command::new(bin)
+        .args(["sign", "--key"])
+        .arg(alice_dir.join("sign.key"))
+        .arg("--in")
+        .arg(&payload_path)
+        .arg("--passphrase-file")
+        .arg(&pass_file)
+        .output()
+        .expect("sign");
+    assert_eq!(sign_out.status.code(), Some(0));
+
+    let ver_ok = Command::new(bin)
+        .args(["verify", "--key"])
+        .arg(alice_dir.join("sign.pub"))
+        .args(["--verify-fingerprint", &alice_fp_compact, "--in"])
+        .arg(&payload_path)
+        .output()
+        .expect("verify ok pinned");
+    assert_eq!(ver_ok.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&ver_ok.stderr).contains(&alice_fp));
+
+    let ver_bad = Command::new(bin)
+        .args(["verify", "--key"])
+        .arg(alice_dir.join("sign.pub"))
+        .args(["--verify-fingerprint", &bob_fp, "--in"])
+        .arg(&payload_path)
+        .output()
+        .expect("verify mismatch pinned");
+    assert_eq!(ver_bad.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&root);
+}
